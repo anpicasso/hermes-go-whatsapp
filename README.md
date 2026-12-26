@@ -26,7 +26,7 @@ Webhook configuration remains intentionally not implemented. This plugin never w
 
 ## Same-session webhook watch (opt-in, WAIT/REPORT)
 
-The watch continues the **existing Hermes conversation that armed it** instead of creating a new webhook session for every WhatsApp message. A dedicated signed Hermes route is consumed by the `pre_gateway_dispatch` hook only when its `source.chat_name` is exactly `webhook/<watch_route>`; matching events are deduplicated by `(session_id, message id)` and scheduled into the arming session with `ctx.inject_message`. No LLM turn runs for the webhook itself, no HTTP server is started, and the plugin itself has no WhatsApp send path.
+The watch continues the **existing Hermes conversation that armed it** instead of creating a new webhook session for every WhatsApp message. A dedicated signed Hermes route is consumed by the `pre_gateway_dispatch` hook only when its `source.chat_name` is exactly `webhook/<watch_route>`; matching events are deduplicated by `(slot, message id)` and scheduled into the arming session with `ctx.inject_message`. No LLM turn runs for the webhook itself, no HTTP server is started, and the plugin itself has no WhatsApp send path.
 
 ### Prerequisites (operator-owned)
 
@@ -38,7 +38,7 @@ The watch continues the **existing Hermes conversation that armed it** instead o
 # path: /webhooks/gowa-session-watch
 signature: github          # GOWA signs the raw body in X-Hub-Signature-256
 filters:
-  field: session_id
+  field: device_id   # v10; use session_id on v9
   equals: hermes-watch-test   # the GOWA slot this route accepts
 toolsets: []
 deliver: log
@@ -74,12 +74,12 @@ The five-minute follow-up is delivered by one supervised gateway task started fr
 The slash commands remain optional; users do not need to type them. From the conversation that should receive the messages:
 
 ```text
-/gowa-watch start <session_id> <chat_jid> [minutes]
+/gowa-watch start <device_id> <chat_jid> [minutes]
 /gowa-watch status
 /gowa-watch stop
 ```
 
-- `<session_id>` is the top-level GOWA **slot** id from the webhook payload (`session_id`), not `device_id` (that field is the account's own WhatsApp JID). A payload without `session_id` is ignored; the plugin does not guess.
+- `<device_id>` is the registered GOWA slot. When upgrading to v10, change the signed route filter from `session_id` to `device_id`. On v9, `session_id` is the slot and `device_id` is the account JID; on v10, `device_id` is the slot and `device_jid` is the account JID. Mixed identities and bare account JIDs without an unambiguous slot are ignored.
 - `<chat_jid>` must be a direct chat JID (`...@s.whatsapp.net` or `...@lid`). Groups, newsletters, and broadcasts are refused.
 - `minutes` defaults to 60 and is capped at 1440 (24 hours).
 - Exactly one watch exists per profile, owned by the arming conversation's session key. Another conversation is refused without leaking the watched target; after `/new` the same conversation can inspect or stop the stale pin.
@@ -89,8 +89,8 @@ Accepted payload shape ([GOWA v10.9.0 webhook docs](https://github.com/aldinokem
 ```json
 {
   "event": "message",
-  "device_id": "15550000000@s.whatsapp.net",
-  "session_id": "hermes-watch-test",
+  "device_id": "hermes-watch-test",
+  "device_jid": "15550000000@s.whatsapp.net",
   "payload": {
     "id": "3EB0...",
     "chat_id": "15551234567@s.whatsapp.net",
@@ -109,7 +109,7 @@ Only `event: message`, `is_from_me: false`, an exact slot/chat match, and a non-
 - Exactly one follow-up is pending per watch. `wait` for the same message is idempotent (it does not extend the deadline); a new inbound message reschedules the pending follow-up to itself; `stop`, re-arm, expiry, `/new`, and `handled` cancel it. A delivered or handled message cannot be re-armed, so one message cannot self-rewait indefinitely. Stale `message_id` or follow-up tokens are refused and reported.
 - The follow-up task exists only in the live in-process gateway. It survives an exiting tool worker, but not a gateway process exit: after a restart, an overdue follow-up is delivered on the next inbound event that reaches `pre_gateway_dispatch`; without one it remains pending until expiry. Under `plugins.isolation: host` injection is unavailable, so the watch consumes without delivering.
 - The session id is captured at arming and rechecked against the live `SessionStore` before every delivery, including the follow-up. `/new` (or any session-id change) stops the watch instead of silently delivering into a different transcript. The check and the host's scheduling are separate steps, so a `/new` racing the schedule can still land in the new transcript; this is best-effort pinning, not a lock.
-- Dedupe uses a SQLite claim keyed by `(session_id, message id)` and is retained for 24 hours. A failed schedule releases the claim; a rejected message is never marked scheduled.
+- Dedupe uses a SQLite claim keyed by `(slot, message id)` and is retained for 24 hours. A failed schedule releases the claim; a rejected message is never marked scheduled.
 - `ctx.inject_message` returning `True` means the host accepted the message for **scheduling**, not that a turn ran or a reply was delivered. Delivery is not transactional or exactly-once: a crash after scheduling can lose one message, and a crash after a claim but before scheduling delays retry by up to 5 minutes.
 - A follow-up injection refusal is retried at most three times, one minute apart, then reported as `follow-up FAILED` in status. `wait` returns `ok: false` when no live supervisor can be started; it never silently arms an undeliverable deadline.
 - GOWA sees HTTP 202 when the route is consumed even if injection was refused. `202` means "not sent to a fallback webhook LLM", not "delivered to the session"; check `/gowa-watch status` and the gateway log.
