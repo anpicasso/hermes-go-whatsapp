@@ -47,6 +47,7 @@ def existing_gowa(
     required_auth: str | None = None,
     *,
     info_results=None,
+    devices_results=None,
     server_name: str = "WhatsApp Web Multidevice MCP Server",
 ):
     info_results = {"version": "v9.9.0"} if info_results is None else info_results
@@ -77,7 +78,7 @@ def existing_gowa(
                 self._json({"results": info_results})
                 return
             if self.path == "/devices":
-                self._json({"results": None})
+                self._json({"results": devices_results})
                 return
             self.send_response(404)
             self.end_headers()
@@ -258,6 +259,20 @@ class PluginTests(unittest.TestCase):
                     }
                 )
 
+    def test_v10_pairing_checks_paginated_devices_before_posting_json(self) -> None:
+        slot = {"results": {"id": "work", "state": "disconnected"}}
+        args = {"action": "code", "device_id": "work", "phone": "+15550001234"}
+        other = {"id": "personal", "jid": "15550001234@s.whatsapp.net"}
+        for devices in ({"data": [other]}, {}, {"data": None}):
+            with mock.patch.object(PLUGIN, "_request", side_effect=[slot, {"results": devices}]) as request:
+                with self.assertRaises(PLUGIN.GowaError):
+                    PLUGIN._device_login(args)
+                self.assertEqual(request.call_count, 2)
+        replies = [slot, {"results": {"data": []}}, {"results": {"pair_code": "ABCD-EFGH"}}]
+        with mock.patch.object(PLUGIN, "_request", side_effect=replies) as request:
+            PLUGIN._device_login(args)
+            request.assert_called_with("POST", "/devices/work/login/code", {"phone": "15550001234"}, login=True)
+
     def test_code_login_checks_duplicates_for_existing_empty_slot(self) -> None:
         calls: list[tuple[str, str, object]] = []
 
@@ -405,7 +420,7 @@ class InstallerTests(unittest.TestCase):
         writes: list[tuple[str, str]] = []
         removals: list[str] = []
 
-        with tempfile.TemporaryDirectory() as temp, existing_gowa() as base_url:
+        with tempfile.TemporaryDirectory() as temp, existing_gowa(devices_results={"data": []}) as base_url:
             result = INSTALLER.install(
                 base_url=base_url,
                 _hermes_home=Path(temp),
@@ -479,10 +494,10 @@ class InstallerTests(unittest.TestCase):
 
     def test_release_assets_cover_supported_native_hosts(self) -> None:
         expected = {
-            ("Linux", "amd64"): ("whatsapp_9.9.0_linux_amd64.zip", "linux-amd64"),
-            ("Darwin", "x86_64"): ("whatsapp_9.9.0_darwin_amd64.zip", "darwin-amd64"),
-            ("Darwin", "aarch64"): ("whatsapp_9.9.0_darwin_arm64.zip", "darwin-arm64"),
-            ("Windows", "AMD64"): ("whatsapp_9.9.0_windows_amd64.zip", "windows-amd64.exe"),
+            ("Linux", "amd64"): ("whatsapp_10.9.0_linux_amd64.zip", "linux-amd64"),
+            ("Darwin", "x86_64"): ("whatsapp_10.9.0_darwin_amd64.zip", "darwin-amd64"),
+            ("Darwin", "aarch64"): ("whatsapp_10.9.0_darwin_arm64.zip", "darwin-arm64"),
+            ("Windows", "AMD64"): ("whatsapp_10.9.0_windows_amd64.zip", "windows-amd64.exe"),
         }
         for (system, machine), (asset, member) in expected.items():
             with self.subTest(system=system, machine=machine):

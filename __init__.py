@@ -110,9 +110,13 @@ def _missing_device(exc: GowaError, device_id: str) -> bool:
 
 
 def _find_device_by_phone(payload: Any, phone: str, exclude_id: str) -> str | None:
-    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict) or "results" not in payload:
+        raise GowaError("GOWA device list response was invalid")
+    results = payload["results"]
     if results is None:
         return None
+    if isinstance(results, dict):
+        results = results.get("data")
     if not isinstance(results, list):
         raise GowaError("GOWA device list response was invalid")
     for device in results:
@@ -262,18 +266,19 @@ def _device_login(args: dict[str, Any]) -> Any:
         _ensure_unpaired(existing, raw_id)
 
     if phone_digits is not None:
-        duplicate = _find_device_by_phone(_request("GET", "/devices"), phone_digits, raw_id)
+        devices = _request("GET", "/devices")
+        duplicate = _find_device_by_phone(devices, phone_digits, raw_id)
         if duplicate:
             raise GowaError(f"phone {phone} is already linked to device {duplicate}; use that device_id instead")
     if missing:
         _request("POST", "/devices", {"device_id": raw_id})
 
     if action == "code":
-        payload = _request(
-            "POST",
-            f"/devices/{device_id}/login/code?{urlencode({'phone': phone_digits})}",
-            login=True,
-        )
+        path = f"/devices/{device_id}/login/code"
+        if isinstance(devices["results"], dict):
+            payload = _request("POST", path, {"phone": phone_digits}, login=True)
+        else:
+            payload = _request("POST", f"{path}?{urlencode({'phone': phone_digits})}", login=True)
         results = payload.get("results") if isinstance(payload, dict) else None
         if (
             not isinstance(results, dict)
