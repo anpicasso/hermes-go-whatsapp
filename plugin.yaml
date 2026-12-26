@@ -1,9 +1,9 @@
 name: go-whatsapp
-version: 0.6.1
+version: 0.7.0
 kind: standalone
 manifest_version: 2
 requires_hermes: ">=0.23.1"
-description: Connect existing GOWA or install a pinned local service, plus REST device tools and one opt-in same-session webhook watch.
+description: Connect existing GOWA v10 or install a pinned local service, plus REST device tools and one opt-in same-session webhook watch.
 author: anpicasso
 license: MIT
 homepage: https://github.com/anpicasso/hermes-go-whatsapp

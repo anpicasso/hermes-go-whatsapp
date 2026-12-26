@@ -100,7 +100,7 @@ def webhook_event(
         "is_from_me": is_from_me,
         "sender_display_name": "Private Sender",
     }
-    raw = {"event": event_type, "device_id": "15550000000@s.whatsapp.net", "session_id": slot, "payload": payload}
+    raw = {"event": event_type, "device_id": slot, "device_jid": "15550000000@s.whatsapp.net", "payload": payload}
     return SimpleNamespace(
         raw_message=raw,
         source=SimpleNamespace(platform=platform, chat_name=f"webhook/{route}"),
@@ -171,33 +171,12 @@ class SessionWatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result, {"action": "skip", "reason": "gowa session watch"})
         self.assertEqual(self.ctx.injected, [])
 
-    async def test_v10_device_id_matches_slot_and_dedupes_across_versions(self) -> None:
-        event = webhook_event()
-        raw = event.raw_message
-        raw["device_jid"] = raw["device_id"]
-        raw["device_id"] = "other-slot"
-        del raw["session_id"]
-        await self.hook(event)
-        self.assertEqual(self.ctx.injected, [])
-        raw["device_id"] = SLOT
-        await self.hook(event)
-        self.assertEqual(len(self.ctx.injected), 1)
-        await self.hook(webhook_event())
-        self.assertEqual(len(self.ctx.injected), 1)
-
-    async def test_v10_requires_device_id_and_rejects_mixed_identity(self) -> None:
-        event = webhook_event()
-        raw = event.raw_message
-        raw["device_jid"] = raw.pop("device_id")
-        await self.hook(event)
-        del raw["session_id"]
-        await self.hook(event)
-        self.assertEqual(self.ctx.injected, [])
-
-    async def test_missing_session_id_fails_closed(self) -> None:
-        event = webhook_event()
-        del event.raw_message["session_id"]
-        self.assertEqual(await self.hook(event), {"action": "skip", "reason": "gowa session watch"})
+    async def test_watch_requires_unambiguous_device_id(self) -> None:
+        for identity in ({}, {"device_jid": SLOT}, {"device_id": SLOT, "session_id": "other"}):
+            event = webhook_event()
+            del event.raw_message["device_id"], event.raw_message["device_jid"]
+            event.raw_message.update(identity)
+            await self.hook(event)
         self.assertEqual(self.ctx.injected, [])
 
     async def test_other_routes_and_platforms_are_not_consumed(self) -> None:

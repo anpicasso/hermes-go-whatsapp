@@ -7,7 +7,7 @@ A Hermes Agent `go-whatsapp` plugin that connects an existing [GOWA](https://git
 ## What it provides
 
 - `hermes gowa setup`: installs and verifies **GOWA v10.9.0** on Linux x86_64, macOS x86_64/arm64, or Windows x86_64, using a kernel-selected free loopback port.
-- `hermes gowa setup --base-url ...`: verifies and connects an existing GOWA without downloading or installing anything.
+- `hermes gowa setup --base-url ...`: verifies and connects an existing **GOWA v10** server without downloading or installing anything.
 - For local setup, a persistent native user service bound to `127.0.0.1` with generated Basic Auth: `systemd --user`, a macOS LaunchAgent, or Windows Task Scheduler.
 - Native GOWA MCP tools for sending, messages, chats, groups, schedules, session status, and newsletters.
 - Three Hermes tools for the REST gaps:
@@ -38,7 +38,7 @@ The watch continues the **existing Hermes conversation that armed it** instead o
 # path: /webhooks/gowa-session-watch
 signature: github          # GOWA signs the raw body in X-Hub-Signature-256
 filters:
-  field: device_id   # v10; use session_id on v9
+  field: device_id
   equals: hermes-watch-test   # the GOWA slot this route accepts
 toolsets: []
 deliver: log
@@ -79,7 +79,7 @@ The slash commands remain optional; users do not need to type them. From the con
 /gowa-watch stop
 ```
 
-- `<device_id>` is the registered GOWA slot. When upgrading to v10, change the signed route filter from `session_id` to `device_id`. On v9, `session_id` is the slot and `device_id` is the account JID; on v10, `device_id` is the slot and `device_jid` is the account JID. Mixed identities and bare account JIDs without an unambiguous slot are ignored.
+- Filter on `device_id` (the registered GOWA slot), not `device_jid` (the account JID).
 - `<chat_jid>` must be a direct chat JID (`...@s.whatsapp.net` or `...@lid`). Groups, newsletters, and broadcasts are refused.
 - `minutes` defaults to 60 and is capped at 1440 (24 hours).
 - Exactly one watch exists per profile, owned by the arming conversation's session key. Another conversation is refused without leaking the watched target; after `/new` the same conversation can inspect or stop the stale pin.
@@ -186,9 +186,9 @@ Remote URLs require HTTPS and a bearer token. The token is saved as `GOWA_AUTH_H
 
 Back up the runtime directory and service environment before running setup. Existing local credentials and the selected loopback port are preserved.
 
-GOWA v10 returns device lists in `results.data`. The plugin also supports v9 arrays and sends pairing requests as JSON on v10. Check [upstream migration notes](https://github.com/aldinokemal/go-whatsapp-web-multidevice/blob/v10.9.0/docs/migrasi-v10.md) before upgrading scripts that parse raw responses.
+This plugin requires GOWA v10. Device lists use `results.data` and phone-code pairing uses a JSON body. Update signed watch filters from `session_id` to `device_id` before resuming delivery. Check [upstream migration notes](https://github.com/aldinokemal/go-whatsapp-web-multidevice/blob/v10.9.0/docs/migrasi-v10.md) before upgrading scripts that parse raw responses.
 
-GOWA v9.8+ rejects private-address media and link-preview URL fetches. A temporary localhost file server is no longer a supported attachment source; use a reachable public HTTPS URL or the upstream authenticated multipart REST upload path. Do not disable the upstream URL guard. The native MCP catalog now includes `whatsapp_user` and `whatsapp_newsletter` (eight tools total). See the [upstream upgrade notes](https://github.com/aldinokemal/go-whatsapp-web-multidevice/releases/tag/v9.8.0) for remote authentication, trusted browser origins, and TLS changes.
+GOWA v10 rejects private-address media and link-preview URL fetches. A temporary localhost file server is no longer a supported attachment source; use a reachable public HTTPS URL or the upstream authenticated multipart REST upload path. Do not disable the upstream URL guard. The native MCP catalog now includes `whatsapp_user` and `whatsapp_newsletter` (eight tools total).
 
 ## What setup changes
 

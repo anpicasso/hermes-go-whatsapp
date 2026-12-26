@@ -50,7 +50,8 @@ def existing_gowa(
     devices_results=None,
     server_name: str = "WhatsApp Web Multidevice MCP Server",
 ):
-    info_results = {"version": "v9.9.0"} if info_results is None else info_results
+    info_results = {"version": INSTALLER.GOWA_VERSION} if info_results is None else info_results
+    devices_results = {"data": []} if devices_results is None else devices_results
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
@@ -101,7 +102,7 @@ def existing_gowa(
                         "capabilities": {},
                         "serverInfo": {
                             "name": server_name,
-                            "version": "v9.9.0",
+                            "version": INSTALLER.GOWA_VERSION,
                         },
                     },
                 }
@@ -172,16 +173,7 @@ class PluginTests(unittest.TestCase):
             if method == "GET" and path == "/devices/new-slot":
                 raise PLUGIN.GowaError("not found", 404)
             if method == "GET" and path == "/devices":
-                return {
-                    "results": [
-                        {
-                            "id": "personal",
-                            "phone_number": "",
-                            "jid": "15551234567@s.whatsapp.net",
-                            "state": "logged_in",
-                        }
-                    ]
-                }
+                return {"results": {"data": [{"id": "personal", "jid": "15551234567@s.whatsapp.net"}]}}
             if method == "POST" and path == "/devices":
                 self.fail("duplicate-number preflight must run before slot creation")
             self.fail(f"unexpected request: {method} {path}")
@@ -216,12 +208,12 @@ class PluginTests(unittest.TestCase):
         def unique_request(method: str, path: str, body=None, *, login: bool = False):
             calls.append((method, path, body))
             if method == "GET" and path == "/devices/work":
-                raise PLUGIN.GowaError("GOWA returned HTTP 500: device work not found", 500)
+                raise PLUGIN.GowaError("not found", 404)
             if method == "GET" and path == "/devices":
-                return {"results": [{"id": "personal", "phone_number": "+15550000000"}]}
+                return {"results": {"data": [{"id": "personal", "phone_number": "+15550000000"}]}}
             if method == "POST" and path == "/devices":
                 return {"results": {"id": "work"}}
-            if method == "POST" and path.startswith("/devices/work/login/code?"):
+            if method == "POST" and path == "/devices/work/login/code":
                 return {"results": {"device_id": "work", "pair_code": "ABCD-EFGH"}}
             self.fail(f"unexpected request: {method} {path}")
 
@@ -236,14 +228,7 @@ class PluginTests(unittest.TestCase):
             )
         self.assertEqual(result["results"]["pair_code"], "ABCD-EFGH")
         self.assertIn(("POST", "/devices", {"device_id": "work"}), calls)
-        self.assertTrue(
-            any(
-                method == "POST"
-                and path.startswith("/devices/work/login/code?phone=")
-                and "%2B" not in path
-                for method, path, _ in calls
-            )
-        )
+        self.assertIn(("POST", "/devices/work/login/code", {"phone": "15551234567"}), calls)
 
         with mock.patch.object(
             PLUGIN,
@@ -263,7 +248,7 @@ class PluginTests(unittest.TestCase):
         slot = {"results": {"id": "work", "state": "disconnected"}}
         args = {"action": "code", "device_id": "work", "phone": "+15550001234"}
         other = {"id": "personal", "jid": "15550001234@s.whatsapp.net"}
-        for devices in ({"data": [other]}, {}, {"data": None}):
+        for devices in ({"data": [other]}, {}, {"data": None}, [], None):
             with mock.patch.object(PLUGIN, "_request", side_effect=[slot, {"results": devices}]) as request:
                 with self.assertRaises(PLUGIN.GowaError):
                     PLUGIN._device_login(args)
@@ -281,7 +266,7 @@ class PluginTests(unittest.TestCase):
             if method == "GET" and path == "/devices/work":
                 return {"results": {"id": "work", "state": "disconnected"}}
             if method == "GET" and path == "/devices":
-                return {"results": [{"id": "personal", "jid": "15551234567@s.whatsapp.net"}]}
+                return {"results": {"data": [{"id": "personal", "jid": "15551234567@s.whatsapp.net"}]}}
             self.fail(f"pairing should not start: {method} {path}")
 
         with mock.patch.object(PLUGIN, "_request", side_effect=request):
@@ -303,8 +288,8 @@ class PluginTests(unittest.TestCase):
             if method == "GET" and path == "/devices/work":
                 return {"results": {"id": "work", "state": "disconnected"}}
             if method == "GET" and path == "/devices":
-                return {"results": []}
-            if method == "POST" and path.startswith("/devices/work/login/code?"):
+                return {"results": {"data": []}}
+            if method == "POST" and path == "/devices/work/login/code":
                 return {"results": None}
             self.fail(f"unexpected request: {method} {path}")
 
@@ -420,14 +405,14 @@ class InstallerTests(unittest.TestCase):
         writes: list[tuple[str, str]] = []
         removals: list[str] = []
 
-        with tempfile.TemporaryDirectory() as temp, existing_gowa(devices_results={"data": []}) as base_url:
+        with tempfile.TemporaryDirectory() as temp, existing_gowa() as base_url:
             result = INSTALLER.install(
                 base_url=base_url,
                 _hermes_home=Path(temp),
                 _config_setter=lambda key, value, force=False: writes.append((key, value)),
                 _config_unsetter=removals.append,
             )
-        self.assertEqual(result["version"], "v9.9.0")
+        self.assertEqual(result["version"], INSTALLER.GOWA_VERSION)
         self.assertEqual(
             removals,
             ["GOWA_AUTH_HEADER", "mcp_servers.gowa.headers.Authorization"],
@@ -438,6 +423,12 @@ class InstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             with existing_gowa(info_results=["not", "gowa"]) as base_url:
                 with self.assertRaisesRegex(INSTALLER.SetupError, "did not identify"):
+                    INSTALLER.install(base_url=base_url, _hermes_home=Path(temp))
+            with existing_gowa(info_results={"version": "v9.9.0"}) as base_url:
+                with self.assertRaisesRegex(INSTALLER.SetupError, "GOWA v10"):
+                    INSTALLER.install(base_url=base_url, _hermes_home=Path(temp))
+            with existing_gowa(devices_results=[]) as base_url:
+                with self.assertRaisesRegex(INSTALLER.SetupError, "device list"):
                     INSTALLER.install(base_url=base_url, _hermes_home=Path(temp))
             with existing_gowa(server_name="another MCP server") as base_url:
                 with self.assertRaisesRegex(INSTALLER.SetupError, "did not identify"):
