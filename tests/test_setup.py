@@ -348,6 +348,15 @@ class InstallerTests(unittest.TestCase):
             self.assertNotEqual(values["WHATSAPP_WEBHOOK_SECRET"], "secret")
             self.assertEqual((home / ".local/share/gowa/runtime").stat().st_mode & 0o777, 0o700)
 
+    def test_setup_reuses_one_registration_and_rejects_conflicts(self) -> None:
+        base = "http://127.0.0.1:3456"
+        server = {"url": base + "/mcp"}
+        for name in ("gowa-mcp", "gowa", "custom"):
+            self.assertEqual(INSTALLER._mcp_key({name: server}, base), "mcp_servers." + name)
+        for entries in ({"gowa": server, "gowa-mcp": server}, {"gowa-mcp": {"url": "other"}}):
+            with self.assertRaises(INSTALLER.SetupError):
+                INSTALLER._mcp_key(entries, base)
+
     def test_hermes_configuration_uses_secret_placeholder(self) -> None:
         writes: list[tuple[str, str, bool]] = []
 
@@ -356,10 +365,10 @@ class InstallerTests(unittest.TestCase):
 
         INSTALLER._configure_hermes("http://127.0.0.1:3456", "Basic obviously-fake", setter)
         values = {key: value for key, value, _ in writes}
-        self.assertEqual(values["mcp_servers.gowa.url"], "http://127.0.0.1:3456/mcp")
+        self.assertEqual(values["mcp_servers.gowa-mcp.url"], "http://127.0.0.1:3456/mcp")
         self.assertEqual(values["plugins.entries.go-whatsapp.settings.base_url"], "http://127.0.0.1:3456")
         self.assertEqual(
-            values["mcp_servers.gowa.headers.Authorization"], "${GOWA_AUTH_HEADER}"
+            values["mcp_servers.gowa-mcp.headers.Authorization"], "${GOWA_AUTH_HEADER}"
         )
         self.assertTrue(all(force for _, _, force in writes))
 
@@ -385,7 +394,7 @@ class InstallerTests(unittest.TestCase):
         values = dict(writes)
         self.assertEqual(result["mode"], "existing server (not managed)")
         self.assertEqual(values["GOWA_AUTH_HEADER"], "Bearer valid-token")
-        self.assertEqual(values["mcp_servers.gowa.url"], f"{base_url}/mcp")
+        self.assertEqual(values["mcp_servers.gowa-mcp.url"], f"{base_url}/mcp")
 
     def test_existing_gowa_missing_or_bad_bearer_fails_before_config(self) -> None:
         writes: list[tuple[str, str]] = []
@@ -415,7 +424,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result["version"], INSTALLER.GOWA_VERSION)
         self.assertEqual(
             removals,
-            ["GOWA_AUTH_HEADER", "mcp_servers.gowa.headers.Authorization"],
+            ["GOWA_AUTH_HEADER", "mcp_servers.gowa-mcp.headers.Authorization"],
         )
         self.assertNotIn("GOWA_AUTH_HEADER", dict(writes))
 

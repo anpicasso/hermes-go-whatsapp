@@ -1,5 +1,5 @@
 name: go-whatsapp
-version: 0.7.0
+version: 0.8.0
 kind: standalone
 manifest_version: 2
 requires_hermes: ">=0.23.1"

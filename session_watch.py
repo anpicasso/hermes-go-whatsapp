@@ -2,7 +2,7 @@
 
 An agent tool or optional slash command arms a watch in its calling conversation. A dedicated,
 signed Hermes webhook route is then consumed by ``pre_gateway_dispatch`` and the bounded
-text is scheduled into that exact session with ``ctx.inject_message``. No LLM run is
+text or attachment notice is scheduled into that exact session with ``ctx.inject_message``. No LLM run is
 created for the webhook itself, no HTTP server is started, and nothing is sent back to
 WhatsApp by the plugin.
 
@@ -13,7 +13,7 @@ spawned from ``pre_gateway_dispatch``, never by the tool worker or a new daemon;
 deadline and generation tokens live in SQLite so a later inbound, stop, ``/new``, expiry,
 or handled action can invalidate it.
 
-Deliberate limits: one watch per plugin/profile, direct chats only, text only, exactly
+Deliberate limits: one watch per plugin/profile, direct chats only, text or attachment notices, exactly
 one pending follow-up, and the watch stops if the bound session id changes (``/new``).
 """
 
@@ -689,7 +689,7 @@ def _internal_notification(text: str) -> str:
         return text + "\n\n" + INTERNAL_NOTIFICATION_FOOTER
 
 
-def _render_watch_message(watch: sqlite3.Row, chat: str, message_id: str, body: str, received_at: float) -> str:
+def _render_watch_message(watch: sqlite3.Row, chat: str, message_id: str, body: str | dict[str, str], received_at: float) -> str:
     watch_ref = _watch_ref(watch)
     generation = int(watch["generation"])
     text = (
@@ -752,7 +752,7 @@ def _render_followup(watch: sqlite3.Row, last_message_at: float | None) -> str:
     return _internal_notification(text)
 
 
-def _parse_payload(raw: Any) -> tuple[str, str, str, str]:
+def _parse_payload(raw: Any) -> tuple[str, str, str, str | dict[str, str]]:
     if not isinstance(raw, dict):
         raise WatchError("payload is not an object")
     if raw.get("event") != "message":
@@ -767,14 +767,27 @@ def _parse_payload(raw: Any) -> tuple[str, str, str, str]:
         raise WatchError("outbound or unclassified message")
     chat = _chat_jid(payload.get("chat_id"))
     message_id = _clean(payload.get("id"), "message id")
-    body = payload.get("body")
+    kinds = [k for k in ("image", "video", "audio", "document", "sticker", "video_note") if payload.get(k)]
+    if len(kinds) > 1:
+        raise WatchError("ambiguous attachment")
+    body = payload.get("body", "")
+    if kinds:
+        media = payload[kinds[0]]
+        if isinstance(media, dict):
+            body = body or media.get("caption", "")
+            media = media.get("path") or media.get("url")
+        if not isinstance(media, str) or not media.strip():
+            raise WatchError("invalid attachment")
     if not isinstance(body, str):
-        raise WatchError("message has no text body")
+        raise WatchError("invalid message body")
     body = "".join(ch for ch in body if ch in "\n\t" or 32 <= ord(ch) != 127).strip()
-    if not body:
+    if not body and not kinds:
         raise WatchError("message has no text body")
     if len(body) > MAX_BODY:
         body = body[:MAX_BODY] + "\n[truncated]"
+    # Never relay a media locator, file name, raw message or bytes to the session.
+    if kinds:
+        return slot, chat, message_id, {"attachment": kinds[0], "caption": body}
     return slot, chat, message_id, body
 
 
@@ -1082,7 +1095,7 @@ WATCH_SCHEMA = {
     "name": "gowa_watch",
     "description": (
         "Follow/listen to a WhatsApp conversation when the user asks. Start, inspect, stop, wait, "
-        "or report handled for a bounded same-session watch delivering new incoming text into THIS "
+        "or report handled for a bounded same-session watch delivering incoming text or attachment notices into THIS "
         "Hermes session. Start requires an exact GOWA account slot and direct chat JID; resolve "
         "ambiguity first. wait arms one follow-up five minutes after the latest watched message; "
         "handled cancels it for that exact message. Does not send replies automatically."
