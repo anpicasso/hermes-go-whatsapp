@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 _CTX: Any = None
@@ -102,24 +102,11 @@ def _device_result(payload: Any) -> dict[str, Any]:
     return results
 
 
-def _missing_device(exc: GowaError, device_id: str) -> bool:
-    # GOWA v9.5.0 documents 404 but returns 500 for GET /devices/{missing}.
-    return exc.status == 404 or (
-        exc.status == 500 and str(exc) == f"GOWA returned HTTP 500: device {device_id} not found"
-    )
-
-
 def _find_device_by_phone(payload: Any, phone: str, exclude_id: str) -> str | None:
-    if not isinstance(payload, dict) or "results" not in payload:
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, dict) or not isinstance(results.get("data"), list):
         raise GowaError("GOWA device list response was invalid")
-    results = payload["results"]
-    if results is None:
-        return None
-    if isinstance(results, dict):
-        results = results.get("data")
-    if not isinstance(results, list):
-        raise GowaError("GOWA device list response was invalid")
-    for device in results:
+    for device in results["data"]:
         if not isinstance(device, dict) or str(device.get("id") or "") == exclude_id:
             continue
         if phone in {_phone_digits(device.get("phone_number")), _phone_digits(device.get("jid"))}:
@@ -259,26 +246,21 @@ def _device_login(args: dict[str, Any]) -> Any:
     try:
         existing = _device_result(_request("GET", f"/devices/{device_id}"))
     except GowaError as exc:
-        if not _missing_device(exc, raw_id) or args.get("create_if_missing") is not True:
+        if exc.status != 404 or args.get("create_if_missing") is not True:
             raise
         missing = True
     else:
         _ensure_unpaired(existing, raw_id)
 
     if phone_digits is not None:
-        devices = _request("GET", "/devices")
-        duplicate = _find_device_by_phone(devices, phone_digits, raw_id)
+        duplicate = _find_device_by_phone(_request("GET", "/devices"), phone_digits, raw_id)
         if duplicate:
             raise GowaError(f"phone {phone} is already linked to device {duplicate}; use that device_id instead")
     if missing:
         _request("POST", "/devices", {"device_id": raw_id})
 
-    if action == "code":
-        path = f"/devices/{device_id}/login/code"
-        if isinstance(devices["results"], dict):
-            payload = _request("POST", path, {"phone": phone_digits}, login=True)
-        else:
-            payload = _request("POST", f"{path}?{urlencode({'phone': phone_digits})}", login=True)
+    if phone_digits is not None:
+        payload = _request("POST", f"/devices/{device_id}/login/code", {"phone": phone_digits}, login=True)
         results = payload.get("results") if isinstance(payload, dict) else None
         if (
             not isinstance(results, dict)
@@ -380,7 +362,7 @@ def register(ctx: Any) -> None:
 
     ctx.register_cli_command(
         name="gowa",
-        help="Install pinned GOWA locally or connect an existing server",
+        help="Install pinned GOWA locally or connect an existing v10 server",
         setup_fn=installer.register_cli,
         handler_fn=installer.cli_handler,
         description=f"Configure GOWA REST/MCP and device tools; optionally install {installer.GOWA_VERSION} as a user service.",
@@ -411,7 +393,7 @@ def _demo() -> None:
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             if path == "/devices":
-                return self.send_json({"results": [{"id": item} for item in sorted(devices)]})
+                return self.send_json({"results": {"data": [{"id": item} for item in sorted(devices)]}})
             if path == "/devices/demo":
                 return self.send_json({"results": {"id": "demo"}}) if "demo" in devices else self.send_json({"message": "not found"}, 404)
             if path == "/devices/demo/login":

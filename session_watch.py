@@ -170,10 +170,6 @@ def _chat_jid(value: Any) -> str:
     return chat
 
 
-def _session_slot(value: Any) -> str:
-    return _clean(value, "session_id")
-
-
 def _watch_ref(row: sqlite3.Row) -> str:
     ref = str(row["watch_ref"] or "").strip()
     return ref or f"{row['slot']}-{int(row['generation'])}"
@@ -247,11 +243,11 @@ def _prune(conn: sqlite3.Connection, now: float) -> None:
     conn.execute("DELETE FROM deliveries WHERE at < ?", (now - DEDUP_SECONDS,))
 
 
-def arm_watch(session_slot: Any, chat_jid: Any, minutes: Any, *, session_key: str, session_id: str) -> str:
+def arm_watch(device_id: Any, chat_jid: Any, minutes: Any, *, session_key: str, session_id: str) -> str:
     """Arm or replace this session's watch. Raises ``WatchError`` when not permitted."""
     if not _enabled():
         raise WatchError("watch is disabled; set plugins.entries.go-whatsapp.settings.watch_enabled: true")
-    slot = _session_slot(session_slot)
+    slot = _clean(device_id, "device_id")
     chat = _chat_jid(chat_jid)
     if not isinstance(session_key, str) or not session_key.strip():
         raise WatchError("no trusted session_key was supplied; run this from a gateway conversation")
@@ -761,15 +757,9 @@ def _parse_payload(raw: Any) -> tuple[str, str, str, str]:
         raise WatchError("payload is not an object")
     if raw.get("event") != "message":
         raise WatchError("event is not message")
-    # v9 device_id was the account JID, not the slot. Never route by that JID.
-    if "session_id" in raw:
-        if "device_jid" in raw:
-            raise WatchError("mixed webhook identity fields")
-        slot = _session_slot(raw["session_id"])
-    else:
-        slot = _clean(raw.get("device_id"), "device_id")
-        if "@" in slot and not raw.get("device_jid"):
-            raise WatchError("ambiguous account JID without a device slot")
+    slot = _clean(raw.get("device_id"), "device_id")
+    if "session_id" in raw or ("@" in slot and not raw.get("device_jid")):
+        raise WatchError("ambiguous webhook device identity")
     payload = raw.get("payload")
     if not isinstance(payload, dict):
         raise WatchError("payload body is not an object")
@@ -1101,7 +1091,7 @@ WATCH_SCHEMA = {
         "type": "object",
         "properties": {
             "action": {"type": "string", "enum": ["start", "status", "stop", "wait", "handled"]},
-            "device_id": {"type": "string", "description": "Required for start: exact GOWA device SLOT (e.g. personal), matching webhook device_id (v10) or session_id (v9)."},
+            "device_id": {"type": "string", "description": "Required for start: exact GOWA device SLOT (e.g. personal), matching the webhook device_id."},
             "chat_jid": {"type": "string", "description": "Required for start: exact direct WhatsApp chat JID."},
             "minutes": {"type": "integer", "minimum": 1, "maximum": MAX_MINUTES, "default": DEFAULT_MINUTES},
             "message_id": {"type": "string", "description": "Required for wait and handled: the Message-ID from the watch prompt; stale ids are refused."},

@@ -85,7 +85,7 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
         help=f"Install pinned GOWA {GOWA_VERSION}, or connect an existing server",
     )
     setup.add_argument("--port", type=int, help="Local loopback port (default: kernel-selected free port)")
-    setup.add_argument("--base-url", help="Existing GOWA origin; skips download and service setup")
+    setup.add_argument("--base-url", help="Existing GOWA v10 origin; skips download and service setup")
     setup.add_argument("--auth-bearer", metavar="TOKEN", help="Bearer token for an existing GOWA server")
     parser.set_defaults(func=cli_handler)
 
@@ -269,20 +269,16 @@ def _verify_existing(base_url: str, auth_header: str | None) -> str:
         raise SetupError("existing GOWA REST probe returned invalid JSON") from exc
     info_results = info.get("results") if isinstance(info, dict) else None
     version = info_results.get("version") if isinstance(info_results, dict) else None
-    if not isinstance(version, str) or not version.startswith("v"):
-        raise SetupError("existing server did not identify itself as GOWA on /app/info")
+    if not isinstance(version, str) or not version.startswith("v10."):
+        raise SetupError("existing server did not identify itself as GOWA v10 on /app/info")
 
     devices_request = Request(f"{base_url}/devices", headers={"Accept": "application/json"})
     try:
         devices = json.loads(_external_read(devices_request, auth_header, "REST /devices").decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SetupError("existing GOWA /devices probe returned invalid JSON") from exc
-    device_results = devices.get("results") if isinstance(devices, dict) else object()
-    if isinstance(device_results, dict):
-        device_results = device_results.get("data", object())
-    if not isinstance(devices, dict) or "results" not in devices or (
-        device_results is not None and not isinstance(device_results, list)
-    ):
+    results = devices.get("results") if isinstance(devices, dict) else None
+    if not isinstance(results, dict) or not isinstance(results.get("data"), list):
         raise SetupError("existing server did not return a GOWA device list on /devices")
 
     initialize = json.dumps(
@@ -293,7 +289,7 @@ def _verify_existing(base_url: str, auth_header: str | None) -> str:
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "hermes-go-whatsapp-setup", "version": "0.6.1"},
+                "clientInfo": {"name": "hermes-go-whatsapp-setup", "version": "0.7.0"},
             },
         }
     ).encode("utf-8")

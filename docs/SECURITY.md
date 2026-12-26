@@ -27,7 +27,7 @@ Local `hermes gowa setup`:
 10. Suppresses startup stdout on every platform as defense in depth; GOWA v10.9.0 also redacts sensitive settings.
 11. Restarts with the native user supervisor: systemd on failure, launchd on unsuccessful exit, and a one-minute Task Scheduler repetition watchdog with `IgnoreNew` on Windows.
 
-Existing-server `hermes gowa setup --base-url ...` downloads nothing and creates no service. It rejects redirects, validates URL/auth inputs, caps probe responses at 1 MiB, and requires `/app/info`, `/devices`, and MCP `initialize` to identify a working GOWA connection before changing Hermes configuration. A remote URL must use HTTPS and `--auth-bearer`.
+Existing-server `hermes gowa setup --base-url ...` downloads nothing and creates no service. It rejects redirects, validates URL/auth inputs, caps probe responses at 1 MiB, and checks the GOWA v10 version on `/app/info`, the `results.data` list on `/devices`, and MCP `initialize` before changing Hermes configuration. A remote URL must use HTTPS and `--auth-bearer`.
 
 The macOS LaunchAgent and Windows `InteractiveToken` task deliberately run only while the user is logged in; boot-time/headless service requires an administrator-managed LaunchDaemon or Windows Service. Windows crash recovery can take up to one minute, and `schtasks /End` is forceful rather than a graceful POSIX signal. macOS stderr is not rotated; Windows overwrites its stderr log on each run.
 
