@@ -14,6 +14,7 @@ import json
 import os
 import platform
 import plistlib
+import re
 import secrets
 import shutil
 import socket
@@ -166,13 +167,18 @@ def install(
         if port != managed_port:
             _ensure_port_free(port)
 
-    archive = _archive if _archive is not None else _download_archive(asset_name)
-    binary = _install_binary(home, archive, asset_sha256, asset_member, system)
     if port is None:
         port = managed_port or _pick_free_loopback_port()
+    base_url = f"http://127.0.0.1:{port}"
+    if _config_setter is None:
+        # Refuse conflicts before writing local files or restarting the service.
+        from hermes_cli.config import load_config
+
+        _mcp_key(load_config().get("mcp_servers") or {}, base_url)
+    archive = _archive if _archive is not None else _download_archive(asset_name)
+    binary = _install_binary(home, archive, asset_sha256, asset_member, system)
     credential, header = _configure_files(home, port, system)
     del credential  # never retain or print the raw Basic credential
-    base_url = f"http://127.0.0.1:{port}"
     service, service_name = _install_service(home, binary, system)
 
     if _run_service:
@@ -289,7 +295,7 @@ def _verify_existing(base_url: str, auth_header: str | None) -> str:
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "hermes-go-whatsapp-setup", "version": "0.7.0"},
+                "clientInfo": {"name": "hermes-go-whatsapp-setup", "version": "0.8.0"},
             },
         }
     ).encode("utf-8")
@@ -484,16 +490,32 @@ def _configure_files(home: Path, port: int, system: str = "Linux") -> tuple[str,
     return credential, header
 
 
+def _mcp_key(servers: dict, base_url: str) -> str:
+    # Reuse a single matching registration; do not shadow a different server or duplicate tools.
+    endpoint = f"{base_url}/mcp"
+    names = [
+        name for name, config in servers.items()
+        if isinstance(config, dict) and config.get("url") == endpoint
+    ]
+    reserved = {"gowa", "gowa-mcp"}.intersection(servers)
+    if len(names) > 1 or reserved.difference(names) or (names and not re.fullmatch(r"[A-Za-z0-9_-]+", str(names[0]))):
+        raise SetupError("conflicting MCP registration; resolve the GOWA server entries before setup")
+    return "mcp_servers." + (str(names[0]) if names else "gowa-mcp")
+
+
 def _configure_hermes(
     base_url: str,
     auth_header: str | None,
     setter: Callable[..., Any] | None = None,
     unsetter: Callable[[str], Any] | None = None,
 ) -> None:
+    servers = {}
     if setter is None:
-        from hermes_cli.config import set_config_value
+        from hermes_cli.config import load_config, set_config_value
 
+        servers = load_config().get("mcp_servers") or {}
         setter = set_config_value
+    mcp = _mcp_key(servers, base_url)
     if not auth_header:
         if unsetter is None:
             from hermes_cli.config import load_config, unset_config_value
@@ -513,18 +535,18 @@ def _configure_hermes(
 
             unsetter = default_unsetter
         unsetter("GOWA_AUTH_HEADER")
-        unsetter("mcp_servers.gowa.headers.Authorization")
+        unsetter(f"{mcp}.headers.Authorization")
 
     for key, value in (
         ("GOWA_BASE_URL", base_url),
-        ("mcp_servers.gowa.url", f"{base_url}/mcp"),
-        ("mcp_servers.gowa.connect_timeout", "15"),
+        (f"{mcp}.url", f"{base_url}/mcp"),
+        (f"{mcp}.connect_timeout", "15"),
         ("plugins.entries.go-whatsapp.settings.base_url", base_url),
     ):
         setter(key, value, force=True)
     if auth_header:
         setter("GOWA_AUTH_HEADER", auth_header, force=True)
-        setter("mcp_servers.gowa.headers.Authorization", "${GOWA_AUTH_HEADER}", force=True)
+        setter(f"{mcp}.headers.Authorization", "${GOWA_AUTH_HEADER}", force=True)
 
 
 def _install_service(home: Path, binary: Path, system: str) -> tuple[Path, str]:

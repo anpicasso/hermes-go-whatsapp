@@ -244,6 +244,34 @@ class SessionWatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.hook(webhook_event()))
         self.assertIn("disabled", await WATCH.command("status", session_key=KEY, session_id=SESSION))
 
+    async def test_media_notices_are_bounded_deduplicated_and_do_not_forward_locators(self) -> None:
+        for kind in ("audio", "image", "video", "document", "sticker", "video_note"):
+            event = webhook_event(message_id=kind)
+            payload = event.raw_message["payload"]
+            del payload["body"]
+            payload[kind] = "statics/media/private" if kind == "audio" else {
+                "url": "https://private.invalid", "filename": "private", "caption": "x" * 5000,
+            }
+            if kind == "image":
+                payload["body"] = "caption"
+            await self.hook(event)
+            await self.hook(event)
+            content = self.ctx.injected[-1][1]
+            self.assertIn(f"Message-ID: {kind}", content)
+            self.assertNotIn("private", content)
+            notice = json.loads(content.split("Body (JSON-encoded external data):\n")[1].splitlines()[0])
+            caption = "" if kind == "audio" else "caption" if kind == "image" else "x" * WATCH.MAX_BODY + "\n[truncated]"
+            self.assertEqual(notice, {"attachment": kind, "caption": caption})
+        self.assertEqual(len(self.ctx.injected), 6)
+
+    async def test_malformed_or_untrusted_media_is_not_injected(self) -> None:
+        for extra in ({"image": True}, {"image": "p", "video": "v"}, {"audio": "p", "is_from_me": True},
+                      {"document": {"caption": "no locator"}}, {"image": "p", "chat_id": "1@g.us"}):
+            event = webhook_event(body="")
+            event.raw_message["payload"].update(extra)
+            await self.hook(event)
+        self.assertFalse(self.ctx.injected)
+
     async def test_body_is_bounded(self) -> None:
         event = webhook_event(body="x" * (WATCH.MAX_BODY + 500))
         await self.hook(event)

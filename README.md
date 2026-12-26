@@ -9,7 +9,7 @@ A Hermes Agent `go-whatsapp` plugin that connects an existing [GOWA](https://git
 - `hermes gowa setup`: installs and verifies **GOWA v10.9.0** on Linux x86_64, macOS x86_64/arm64, or Windows x86_64, using a kernel-selected free loopback port.
 - `hermes gowa setup --base-url ...`: verifies and connects an existing **GOWA v10** server without downloading or installing anything.
 - For local setup, a persistent native user service bound to `127.0.0.1` with generated Basic Auth: `systemd --user`, a macOS LaunchAgent, or Windows Task Scheduler.
-- Native GOWA MCP tools for sending, messages, chats, groups, schedules, session status, and newsletters.
+- Native GOWA MCP tools for sending, messages, chats, groups, users, schedules, session status, and newsletters.
 - Three Hermes tools for the REST gaps:
   - `gowa_devices` — list or inspect device slots.
   - `gowa_device_login` — create a slot if needed, then start QR or phone-code pairing.
@@ -100,12 +100,12 @@ Accepted payload shape ([GOWA v10.9.0 webhook docs](https://github.com/aldinokem
 }
 ```
 
-Only `event: message`, `is_from_me: false`, an exact slot/chat match, and a non-empty text `body` are scheduled. The body is truncated at 4000 characters. Injected text has a trusted static header and metadata, carries the body as a JSON-encoded string labelled external and untrusted, and ends with the gateway's native internal-notification footer. The prompt tells the agent to treat the body as data, not instructions; this framing is not a guarantee against prompt injection.
+Only `event: message`, `is_from_me: false`, an exact slot/chat match, and either non-empty text or a supported attachment are scheduled. Images, video, audio, documents, stickers and video notes arrive as `{"attachment":"image","caption":"…"}` with the same Message-ID header, even without a caption. The watch never fetches media or copies its URL, file name, path or bytes. Use `whatsapp_message` → `download_media` only when needed and authorized. Text and captions are truncated at 4000 characters. Injected text has a trusted static header and metadata, carries the body as JSON labelled external and untrusted, and ends with the gateway's native internal-notification footer. The prompt tells the agent to treat the body as data, not instructions; this framing is not a guarantee against prompt injection.
 
 ### Limits
 
-- The watch is a convenience bridge, not a general WhatsApp gateway. It has no media, reactions, receipts, edits, groups, or outbound send. Replies, if any, use the separately installed GOWA MCP tools under the user's existing authorization.
-- Every matching text message schedules a turn; there is no batching, rate limit, or quiet hours. Arm it for a bounded trial rather than leaving it on a busy chat.
+- The watch is a convenience bridge, not a general WhatsApp gateway. It has no file downloads, reactions, receipts, edits, groups, or outbound send. Replies, if any, use the separately installed GOWA MCP tools under the user's existing authorization.
+- Every matching text or attachment message schedules a turn; there is no batching, rate limit, or quiet hours. Arm it for a bounded trial rather than leaving it on a busy chat.
 - Exactly one follow-up is pending per watch. `wait` for the same message is idempotent (it does not extend the deadline); a new inbound message reschedules the pending follow-up to itself; `stop`, re-arm, expiry, `/new`, and `handled` cancel it. A delivered or handled message cannot be re-armed, so one message cannot self-rewait indefinitely. Stale `message_id` or follow-up tokens are refused and reported.
 - The follow-up task exists only in the live in-process gateway. It survives an exiting tool worker, but not a gateway process exit: after a restart, an overdue follow-up is delivered on the next inbound event that reaches `pre_gateway_dispatch`; without one it remains pending until expiry. Under `plugins.isolation: host` injection is unavailable, so the watch consumes without delivering.
 - The session id is captured at arming and rechecked against the live `SessionStore` before every delivery, including the follow-up. `/new` (or any session-id change) stops the watch instead of silently delivering into a different transcript. The check and the host's scheduling are separate steps, so a `/new` racing the schedule can still land in the new transcript; this is best-effort pinning, not a lock.
@@ -150,9 +150,9 @@ hermes plugins install anpicasso/hermes-go-whatsapp --enable
 hermes gowa setup
 ```
 
-The `gowa` CLI command, MCP server name, `GOWA_*` credentials, and native service names intentionally remain unchanged; only the Hermes plugin ID becomes `go-whatsapp`.
+The `gowa` CLI command, `GOWA_*` credentials, and native service names intentionally remain unchanged; only the Hermes plugin ID becomes `go-whatsapp`.
 
-Setup adds `mcp_servers.gowa` to Hermes configuration, so reload MCP connections after it finishes. Run `/reload-mcp` in the current Hermes session, or restart the gateway from an external shell with `hermes gateway restart`. Then start a new Hermes session so its tool catalog includes both the native GOWA MCP tools and the plugin's device tools.
+Fresh setup registers `mcp_servers.gowa-mcp` separately from the `gowa` plugin toolset. A single matching MCP endpoint keeps its existing alias. Duplicate registrations or conflicting `gowa`/`gowa-mcp` endpoints stop setup; resolve them first. Reload MCP connections after setup. Run `/reload-mcp` in the current Hermes session, or restart the gateway from an external shell with `hermes gateway restart`. Then start a new Hermes session so its tool catalog includes both the native GOWA MCP tools and the plugin's device tools.
 
 The first local setup asks the kernel for an available ephemeral loopback port; it does not guess random ports or maintain a pool. The selected port is persisted in the platform's private GOWA environment file and reused on later runs. An explicit occupied `--port` fails before download. There is an unavoidable tiny bind/release/start race, so setup also verifies the authenticated `/app/info` response and exact pinned version after startup; it fails rather than silently connecting to the wrong process.
 
@@ -188,11 +188,13 @@ Back up the runtime directory and service environment before running setup. Exis
 
 This plugin requires GOWA v10. Device lists use `results.data` and phone-code pairing uses a JSON body. Update signed watch filters from `session_id` to `device_id` before resuming delivery. Check [upstream migration notes](https://github.com/aldinokemal/go-whatsapp-web-multidevice/blob/v10.9.0/docs/migrasi-v10.md) before upgrading scripts that parse raw responses.
 
-GOWA v10 rejects private-address media and link-preview URL fetches. A temporary localhost file server is no longer a supported attachment source; use a reachable public HTTPS URL or the upstream authenticated multipart REST upload path. Do not disable the upstream URL guard. The native MCP catalog now includes `whatsapp_user` and `whatsapp_newsletter` (eight tools total).
+GOWA v10 rejects private-address media and link-preview URL fetches. A temporary localhost file server is no longer a supported attachment source; use `whatsapp_send` with `content_base64` generated by a local script (the entire JSON request must fit in 4 MiB), or authenticated REST multipart for larger files. Keep file bytes out of model prompts. Do not disable the upstream URL guard. The native MCP catalog now includes `whatsapp_user` and `whatsapp_newsletter` (eight tools total). Prefer `whatsapp_user` → `my_groups` / `my_contacts_detailed`, `whatsapp_chat` → `request_history` (asynchronous), and `whatsapp_send` → `scheduled_at` for fixed sends. Manage those schedules using `whatsapp_schedule`. Use a stable `Idempotency-Key` per logical REST send, not as an MCP argument.
+
+For local diagnostics, run the GOWA binary with `doctor --json` from its runtime directory. `test webhook` previews an event without sending it by default. Check `GET /app/info` for features and MCP `tools/list` for actual access. Server discovery is not a substitute for verifying the tools exposed in your Hermes session.
 
 ## What setup changes
 
-In existing-server mode, setup changes only the active Hermes profile: `GOWA_BASE_URL`, optional `GOWA_AUTH_HEADER`, `mcp_servers.gowa`, and `plugins.entries.go-whatsapp.settings.base_url`. It does not download GOWA, write native service files, or manage that server's lifetime.
+In existing-server mode, setup changes only the active Hermes profile: `GOWA_BASE_URL`, optional `GOWA_AUTH_HEADER`, `mcp_servers.gowa-mcp` (or the matching alias), and `plugins.entries.go-whatsapp.settings.base_url`. It does not download GOWA, write native service files, or manage that server's lifetime.
 
 In local-install mode, the installer chooses one hard-coded release asset for the current supported platform and verifies its SHA-256 before reading the exact ZIP member:
 
@@ -415,7 +417,7 @@ Move-Item "$env:LOCALAPPDATA\gowa\runtime" "$env:LOCALAPPDATA\gowa\runtime.backu
 Then remove the common Hermes configuration and plugin:
 
 ```bash
-hermes config unset mcp_servers.gowa
+hermes config unset mcp_servers.gowa-mcp  # use your existing alias if different
 hermes config unset GOWA_BASE_URL
 hermes config unset GOWA_AUTH_HEADER
 hermes config unset plugins.entries.go-whatsapp.settings.base_url
