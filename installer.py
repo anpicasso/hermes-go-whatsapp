@@ -29,30 +29,30 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
-GOWA_VERSION = "v9.9.0"
+GOWA_VERSION = "v10.9.0"
 _RELEASE_BASE = (
     "https://github.com/aldinokemal/go-whatsapp-web-multidevice/"
     f"releases/download/{GOWA_VERSION}"
 )
 _RELEASES = {
     ("Linux", "x86_64"): (
-        "whatsapp_9.9.0_linux_amd64.zip",
-        "b3a0afc3cd2721198de60032a21f7f0aa78e58d0a478a7b00566d1604b7aa574",
+        "whatsapp_10.9.0_linux_amd64.zip",
+        "b8b8e793d2bb0d7136b522aba80cc4a6259d848354c33c7c5e3bdb011011aff1",
         "linux-amd64",
     ),
     ("Darwin", "x86_64"): (
-        "whatsapp_9.9.0_darwin_amd64.zip",
-        "ead32e63f9338019f315d6e70159b44154bc6fc75637faa2c4deae2b90e38398",
+        "whatsapp_10.9.0_darwin_amd64.zip",
+        "3cbbd52c74c6a8e77c35fbaaaf892685cf631ab647f0335676ee4e5ac14fdec2",
         "darwin-amd64",
     ),
     ("Darwin", "arm64"): (
-        "whatsapp_9.9.0_darwin_arm64.zip",
-        "ac1d77adb15a31de558b8dca7871d0fbc7d05fdaab82ed49d9de357cdfe0e1b6",
+        "whatsapp_10.9.0_darwin_arm64.zip",
+        "22b5a1008c4188bc2bcf0ec52f03458ef79b9537424fecc3b673ce1fc505b40f",
         "darwin-arm64",
     ),
     ("Windows", "amd64"): (
-        "whatsapp_9.9.0_windows_amd64.zip",
-        "51fa01ee9379cb8201c4ae07d54fca1b05aee0770a20de91773255dbd3913b69",
+        "whatsapp_10.9.0_windows_amd64.zip",
+        "522f868ff0f782d7769edb4e41cb69fe78b8bf6d71a949e23aa7f5671631fab3",
         "windows-amd64.exe",
     ),
 }
@@ -278,6 +278,8 @@ def _verify_existing(base_url: str, auth_header: str | None) -> str:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SetupError("existing GOWA /devices probe returned invalid JSON") from exc
     device_results = devices.get("results") if isinstance(devices, dict) else object()
+    if isinstance(device_results, dict):
+        device_results = device_results.get("data", object())
     if not isinstance(devices, dict) or "results" not in devices or (
         device_results is not None and not isinstance(device_results, list)
     ):
@@ -291,7 +293,7 @@ def _verify_existing(base_url: str, auth_header: str | None) -> str:
             "params": {
                 "protocolVersion": "2025-03-26",
                 "capabilities": {},
-                "clientInfo": {"name": "hermes-go-whatsapp-setup", "version": "0.6.0"},
+                "clientInfo": {"name": "hermes-go-whatsapp-setup", "version": "0.6.1"},
             },
         }
     ).encode("utf-8")

@@ -6,7 +6,7 @@ A Hermes Agent `go-whatsapp` plugin that connects an existing [GOWA](https://git
 
 ## What it provides
 
-- `hermes gowa setup`: installs and verifies **GOWA v9.9.0** on Linux x86_64, macOS x86_64/arm64, or Windows x86_64, using a kernel-selected free loopback port.
+- `hermes gowa setup`: installs and verifies **GOWA v10.9.0** on Linux x86_64, macOS x86_64/arm64, or Windows x86_64, using a kernel-selected free loopback port.
 - `hermes gowa setup --base-url ...`: verifies and connects an existing GOWA without downloading or installing anything.
 - For local setup, a persistent native user service bound to `127.0.0.1` with generated Basic Auth: `systemd --user`, a macOS LaunchAgent, or Windows Task Scheduler.
 - Native GOWA MCP tools for sending, messages, chats, groups, schedules, session status, and newsletters.
@@ -26,7 +26,7 @@ Webhook configuration remains intentionally not implemented. This plugin never w
 
 ## Same-session webhook watch (opt-in, WAIT/REPORT)
 
-The watch continues the **existing Hermes conversation that armed it** instead of creating a new webhook session for every WhatsApp message. A dedicated signed Hermes route is consumed by the `pre_gateway_dispatch` hook only when its `source.chat_name` is exactly `webhook/<watch_route>`; matching events are deduplicated by `(session_id, message id)` and scheduled into the arming session with `ctx.inject_message`. No LLM turn runs for the webhook itself, no HTTP server is started, and the plugin itself has no WhatsApp send path.
+The watch continues the **existing Hermes conversation that armed it** instead of creating a new webhook session for every WhatsApp message. A dedicated signed Hermes route is consumed by the `pre_gateway_dispatch` hook only when its `source.chat_name` is exactly `webhook/<watch_route>`; matching events are deduplicated by `(slot, message id)` and scheduled into the arming session with `ctx.inject_message`. No LLM turn runs for the webhook itself, no HTTP server is started, and the plugin itself has no WhatsApp send path.
 
 ### Prerequisites (operator-owned)
 
@@ -38,7 +38,7 @@ The watch continues the **existing Hermes conversation that armed it** instead o
 # path: /webhooks/gowa-session-watch
 signature: github          # GOWA signs the raw body in X-Hub-Signature-256
 filters:
-  field: session_id
+  field: device_id   # v10; use session_id on v9
   equals: hermes-watch-test   # the GOWA slot this route accepts
 toolsets: []
 deliver: log
@@ -74,23 +74,23 @@ The five-minute follow-up is delivered by one supervised gateway task started fr
 The slash commands remain optional; users do not need to type them. From the conversation that should receive the messages:
 
 ```text
-/gowa-watch start <session_id> <chat_jid> [minutes]
+/gowa-watch start <device_id> <chat_jid> [minutes]
 /gowa-watch status
 /gowa-watch stop
 ```
 
-- `<session_id>` is the top-level GOWA **slot** id from the webhook payload (`session_id`), not `device_id` (that field is the account's own WhatsApp JID). A payload without `session_id` is ignored; the plugin does not guess.
+- `<device_id>` is the registered GOWA slot. When upgrading to v10, change the signed route filter from `session_id` to `device_id`. On v9, `session_id` is the slot and `device_id` is the account JID; on v10, `device_id` is the slot and `device_jid` is the account JID. Mixed identities and bare account JIDs without an unambiguous slot are ignored.
 - `<chat_jid>` must be a direct chat JID (`...@s.whatsapp.net` or `...@lid`). Groups, newsletters, and broadcasts are refused.
 - `minutes` defaults to 60 and is capped at 1440 (24 hours).
 - Exactly one watch exists per profile, owned by the arming conversation's session key. Another conversation is refused without leaking the watched target; after `/new` the same conversation can inspect or stop the stale pin.
 
-Accepted payload shape ([GOWA v9.9.0 webhook docs](https://github.com/aldinokemal/go-whatsapp-web-multidevice/blob/v9.9.0/docs/webhook-payload.md)):
+Accepted payload shape ([GOWA v10.9.0 webhook docs](https://github.com/aldinokemal/go-whatsapp-web-multidevice/blob/v10.9.0/docs/webhook-payload.md)):
 
 ```json
 {
   "event": "message",
-  "device_id": "15550000000@s.whatsapp.net",
-  "session_id": "hermes-watch-test",
+  "device_id": "hermes-watch-test",
+  "device_jid": "15550000000@s.whatsapp.net",
   "payload": {
     "id": "3EB0...",
     "chat_id": "15551234567@s.whatsapp.net",
@@ -109,7 +109,7 @@ Only `event: message`, `is_from_me: false`, an exact slot/chat match, and a non-
 - Exactly one follow-up is pending per watch. `wait` for the same message is idempotent (it does not extend the deadline); a new inbound message reschedules the pending follow-up to itself; `stop`, re-arm, expiry, `/new`, and `handled` cancel it. A delivered or handled message cannot be re-armed, so one message cannot self-rewait indefinitely. Stale `message_id` or follow-up tokens are refused and reported.
 - The follow-up task exists only in the live in-process gateway. It survives an exiting tool worker, but not a gateway process exit: after a restart, an overdue follow-up is delivered on the next inbound event that reaches `pre_gateway_dispatch`; without one it remains pending until expiry. Under `plugins.isolation: host` injection is unavailable, so the watch consumes without delivering.
 - The session id is captured at arming and rechecked against the live `SessionStore` before every delivery, including the follow-up. `/new` (or any session-id change) stops the watch instead of silently delivering into a different transcript. The check and the host's scheduling are separate steps, so a `/new` racing the schedule can still land in the new transcript; this is best-effort pinning, not a lock.
-- Dedupe uses a SQLite claim keyed by `(session_id, message id)` and is retained for 24 hours. A failed schedule releases the claim; a rejected message is never marked scheduled.
+- Dedupe uses a SQLite claim keyed by `(slot, message id)` and is retained for 24 hours. A failed schedule releases the claim; a rejected message is never marked scheduled.
 - `ctx.inject_message` returning `True` means the host accepted the message for **scheduling**, not that a turn ran or a reply was delivered. Delivery is not transactional or exactly-once: a crash after scheduling can lose one message, and a crash after a claim but before scheduling delays retry by up to 5 minutes.
 - A follow-up injection refusal is retried at most three times, one minute apart, then reported as `follow-up FAILED` in status. `wait` returns `ok: false` when no live supervisor can be started; it never silently arms an undeliverable deadline.
 - GOWA sees HTTP 202 when the route is consumed even if injection was refused. `202` means "not sent to a fallback webhook LLM", not "delivered to the session"; check `/gowa-watch status` and the gateway log.
@@ -182,11 +182,13 @@ hermes gowa setup --base-url http://127.0.0.1:49152
 
 Remote URLs require HTTPS and a bearer token. The token is saved as `GOWA_AUTH_HEADER` in the active Hermes profile's credential environment, not in this repository or the plugin directory. Be aware that GOWA's built-in OAuth bearer handling protects `/mcp`; its global Basic Auth protects REST separately. Because this plugin needs both MCP and `/devices`, a single bearer must be accepted by both surfaces—typically through a reverse proxy—or REST must be unauthenticated on trusted loopback. Setup tests both and refuses a half-working connection.
 
-## Upgrading to GOWA v9.9.0
+## Upgrading to GOWA v10.9.0
 
 Back up the runtime directory and service environment before running setup. Existing local credentials and the selected loopback port are preserved.
 
-GOWA v9.8+ rejects private-address media and link-preview URL fetches. A temporary localhost file server is no longer a supported attachment source; use a reachable public HTTPS URL or the upstream authenticated multipart REST upload path. Do not disable the upstream URL guard. The native MCP catalog now includes `whatsapp_newsletter` (seven tools total). See the [upstream upgrade notes](https://github.com/aldinokemal/go-whatsapp-web-multidevice/releases/tag/v9.8.0) for remote authentication, trusted browser origins, and TLS changes.
+GOWA v10 returns device lists in `results.data`. The plugin also supports v9 arrays and sends pairing requests as JSON on v10. Check [upstream migration notes](https://github.com/aldinokemal/go-whatsapp-web-multidevice/blob/v10.9.0/docs/migrasi-v10.md) before upgrading scripts that parse raw responses.
+
+GOWA v9.8+ rejects private-address media and link-preview URL fetches. A temporary localhost file server is no longer a supported attachment source; use a reachable public HTTPS URL or the upstream authenticated multipart REST upload path. Do not disable the upstream URL guard. The native MCP catalog now includes `whatsapp_user` and `whatsapp_newsletter` (eight tools total). See the [upstream upgrade notes](https://github.com/aldinokemal/go-whatsapp-web-multidevice/releases/tag/v9.8.0) for remote authentication, trusted browser origins, and TLS changes.
 
 ## What setup changes
 
@@ -194,12 +196,12 @@ In existing-server mode, setup changes only the active Hermes profile: `GOWA_BAS
 
 In local-install mode, the installer chooses one hard-coded release asset for the current supported platform and verifies its SHA-256 before reading the exact ZIP member:
 
-- Linux x86_64: `whatsapp_9.9.0_linux_amd64.zip` / `linux-amd64` / `b3a0afc3cd2721198de60032a21f7f0aa78e58d0a478a7b00566d1604b7aa574`
-- macOS x86_64: `whatsapp_9.9.0_darwin_amd64.zip` / `darwin-amd64` / `ead32e63f9338019f315d6e70159b44154bc6fc75637faa2c4deae2b90e38398`
-- macOS arm64: `whatsapp_9.9.0_darwin_arm64.zip` / `darwin-arm64` / `ac1d77adb15a31de558b8dca7871d0fbc7d05fdaab82ed49d9de357cdfe0e1b6`
-- Windows x86_64: `whatsapp_9.9.0_windows_amd64.zip` / `windows-amd64.exe` / `51fa01ee9379cb8201c4ae07d54fca1b05aee0770a20de91773255dbd3913b69`
+- Linux x86_64: `whatsapp_10.9.0_linux_amd64.zip` / `linux-amd64` / `b8b8e793d2bb0d7136b522aba80cc4a6259d848354c33c7c5e3bdb011011aff1`
+- macOS x86_64: `whatsapp_10.9.0_darwin_amd64.zip` / `darwin-amd64` / `3cbbd52c74c6a8e77c35fbaaaf892685cf631ab647f0335676ee4e5ac14fdec2`
+- macOS arm64: `whatsapp_10.9.0_darwin_arm64.zip` / `darwin-arm64` / `22b5a1008c4188bc2bcf0ec52f03458ef79b9537424fecc3b673ce1fc505b40f`
+- Windows x86_64: `whatsapp_10.9.0_windows_amd64.zip` / `windows-amd64.exe` / `522f868ff0f782d7769edb4e41cb69fe78b8bf6d71a949e23aa7f5671631fab3`
 
-Linux and macOS use a versioned binary plus an atomic `current` symlink under `~/.local/lib/gowa/`. Windows writes the versioned executable under `%LOCALAPPDATA%\gowa\lib\v9.9.0\`; the scheduled-task wrapper names that exact path so updates never overwrite a running executable.
+Linux and macOS use a versioned binary plus an atomic `current` symlink under `~/.local/lib/gowa/`. Windows writes the versioned executable under `%LOCALAPPDATA%\gowa\lib\v10.9.0\`; the scheduled-task wrapper names that exact path so updates never overwrite a running executable.
 
 Runtime and service files:
 
@@ -222,7 +224,7 @@ Security-sensitive defaults are changed: loopback-only binding, Basic Auth, UI d
 <plist version="1.0"><dict>
   <key>Label</key><string>com.hermes.gowa</string>
   <key>ProgramArguments</key><array>
-    <string>&lt;HOME&gt;/.local/lib/gowa/v9.9.0/whatsapp</string><string>rest</string>
+    <string>&lt;HOME&gt;/.local/lib/gowa/v10.9.0/whatsapp</string><string>rest</string>
   </array>
   <key>WorkingDirectory</key><string>&lt;HOME&gt;/.local/share/gowa/runtime</string>
   <key>RunAtLoad</key><true/>
@@ -235,7 +237,7 @@ Security-sensitive defaults are changed: loopback-only binding, Basic Auth, UI d
 </dict></plist>
 ```
 
-Setup uses modern domain-aware commands: `launchctl bootout gui/$UID/com.hermes.gowa` when loaded, waits for the old port to close, then runs `launchctl enable gui/$UID/com.hermes.gowa` and `launchctl bootstrap gui/$UID <absolute-plist>`. `RunAtLoad` starts it immediately; `KeepAlive.SuccessfulExit=false` matches systemd's restart-on-failure behavior. The `.env` remains in the private working directory, never in the plist or process arguments. Stdout remains discarded as defense in depth; GOWA v9.9.0 also redacts secrets from its startup settings dump.
+Setup uses modern domain-aware commands: `launchctl bootout gui/$UID/com.hermes.gowa` when loaded, waits for the old port to close, then runs `launchctl enable gui/$UID/com.hermes.gowa` and `launchctl bootstrap gui/$UID <absolute-plist>`. `RunAtLoad` starts it immediately; `KeepAlive.SuccessfulExit=false` matches systemd's restart-on-failure behavior. The `.env` remains in the private working directory, never in the plist or process arguments. Stdout remains discarded as defense in depth; GOWA v10.9.0 also redacts secrets from its startup settings dump.
 
 **Windows:** there is no non-administrator equivalent of a boot-time Windows Service. Setup therefore creates the current user's `Hermes GOWA` Task Scheduler 2.0 task using UTF-16 XML and `schtasks.exe /Create /XML`. Its exact security/lifetime settings are:
 
@@ -271,6 +273,7 @@ Hermes session
   │    ├─ whatsapp_group
   │    ├─ whatsapp_schedule
   │    ├─ whatsapp_app
+  │    ├─ whatsapp_user
   │    └─ whatsapp_newsletter
   │
   └─ go-whatsapp plugin ─► GOWA REST
@@ -316,7 +319,7 @@ The REST API is larger than the native MCP surface, but more tools are not autom
 
 - Device webhook reads/writes or automatic webhook setup. The only inbound path is the explicit, opt-in same-session watch above; it never configures GOWA and never replaces an existing device webhook. General inbound WhatsApp conversations remain out of scope.
 - Passkey/WebAuthn flows, which belong in an interactive browser.
-- Extra REST wrappers for chat history synchronization, participant exports, newsletters, or Chatwoot administration. GOWA v9.9.0 itself exposes newsletter operations through native MCP.
+- Extra REST wrappers for chat history synchronization, participant exports, newsletters, or Chatwoot administration. GOWA v10.9.0 itself exposes newsletter operations through native MCP.
 - Profile/avatar/privacy mutations, presence simulation, or a generic arbitrary REST tool.
 
 The remaining read-only candidates were also reviewed and deliberately omitted. `/user/check` duplicates GOWA's default recipient validation on every send; `/group/info-from-link` serves pre-join browsing rather than outbound messaging; `/app/info` is already consumed by setup and service verification. Add one only if a concrete workflow appears.
@@ -367,7 +370,7 @@ hermes plugins doctor ~/.hermes/plugins/go-whatsapp --ci
 hermes tools list
 ```
 
-Expected MCP discovery: seven tools. Before account pairing, `gowa_devices` should succeed with an empty list. Setup itself is stricter than supervisor status: it sends Basic Auth to `/app/info` and requires the response version to equal `v9.9.0`.
+Expected MCP discovery: eight tools. Before account pairing, `gowa_devices` should succeed with an empty list. Setup itself is stricter than supervisor status: it sends Basic Auth to `/app/info` and requires the response version to equal `v10.9.0`.
 
 ## Logs and troubleshooting
 
@@ -375,7 +378,7 @@ Expected MCP discovery: seven tools. Before account pairing, `gowa_devices` shou
 - macOS: `tail -n 100 ~/.local/share/gowa/runtime/logs/gowa.err.log`
 - Windows PowerShell: `Get-Content "$env:LOCALAPPDATA\gowa\runtime\logs\gowa.err.log" -Tail 100`
 
-GOWA v9.9.0 redacts sensitive values in its startup settings dump. Every native service still discards stdout as defense in depth; stderr remains available through the platform-specific path above.
+GOWA v10.9.0 redacts sensitive values in its startup settings dump. Every native service still discards stdout as defense in depth; stderr remains available through the platform-specific path above.
 
 Automatic local setup selects a currently free port. If an explicit `--port` is occupied, omit it to let the kernel choose or pass another port. For an existing server, an authentication error identifies whether REST or MCP rejected the bearer. If the local service starts but WhatsApp cannot connect, inspect stderr and confirm the host can reach WhatsApp without a proxy.
 

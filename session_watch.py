@@ -761,7 +761,15 @@ def _parse_payload(raw: Any) -> tuple[str, str, str, str]:
         raise WatchError("payload is not an object")
     if raw.get("event") != "message":
         raise WatchError("event is not message")
-    slot = _session_slot(raw.get("session_id"))
+    # v9 device_id was the account JID, not the slot. Never route by that JID.
+    if "session_id" in raw:
+        if "device_jid" in raw:
+            raise WatchError("mixed webhook identity fields")
+        slot = _session_slot(raw["session_id"])
+    else:
+        slot = _clean(raw.get("device_id"), "device_id")
+        if "@" in slot and not raw.get("device_jid"):
+            raise WatchError("ambiguous account JID without a device slot")
     payload = raw.get("payload")
     if not isinstance(payload, dict):
         raise WatchError("payload body is not an object")
@@ -1093,7 +1101,7 @@ WATCH_SCHEMA = {
         "type": "object",
         "properties": {
             "action": {"type": "string", "enum": ["start", "status", "stop", "wait", "handled"]},
-            "device_id": {"type": "string", "description": "Required for start: exact GOWA device SLOT (e.g. personal), matching webhook session_id; not the account JID."},
+            "device_id": {"type": "string", "description": "Required for start: exact GOWA device SLOT (e.g. personal), matching webhook device_id (v10) or session_id (v9)."},
             "chat_jid": {"type": "string", "description": "Required for start: exact direct WhatsApp chat JID."},
             "minutes": {"type": "integer", "minimum": 1, "maximum": MAX_MINUTES, "default": DEFAULT_MINUTES},
             "message_id": {"type": "string", "description": "Required for wait and handled: the Message-ID from the watch prompt; stale ids are refused."},
@@ -1154,7 +1162,7 @@ def tool(args: dict, **_: Any) -> str:
         return json.dumps({"ok": False, "error": "watch tool unavailable or internal error"})
 
 
-_USAGE = "usage: /gowa-watch start <session_id> <chat_jid> [minutes] | status | stop"
+_USAGE = "usage: /gowa-watch start <device_id> <chat_jid> [minutes] | status | stop"
 
 
 async def command(raw_args: str = "", *, session_key: str = "", session_id: str = "", source: Any = None, **_: Any) -> str:
