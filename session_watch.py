@@ -886,12 +886,11 @@ async def _deliver_followup(watch: sqlite3.Row, store: Any) -> None:
 async def _supervise(store: Any, wake: asyncio.Event) -> None:
     """One task owns follow-up timing while any watch is active."""
     try:
-        while True:
-            if not _enabled():
-                return
+        # A wake can win the race with cancellation during plugin unload.
+        while wake is _SUPERVISOR_WAKE and _enabled():
             wake.clear()  # A wake during the threaded read invalidates even an empty result.
             row = await asyncio.to_thread(_active_watch)
-            if wake.is_set():
+            if wake is not _SUPERVISOR_WAKE or wake.is_set():
                 continue
             if row is None:
                 return

@@ -419,6 +419,20 @@ class SessionWatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("uncertain", WATCH.watch_status(session_key=KEY, session_id=SESSION))
         self.assertEqual(len(self.ctx.injected), 1)
 
+    async def test_shutdown_discards_inflight_followup_snapshot(self) -> None:
+        rows = iter([{"followup_state": "pending", "followup_due": 0}, None])
+
+        async def snapshot(fn):
+            WATCH.shutdown()  # The read completes before the scheduled cancellation runs.
+            return next(rows)
+
+        WATCH._remember_runtime(self.store)
+        with mock.patch.object(WATCH.asyncio, "to_thread", side_effect=snapshot), \
+                mock.patch.object(WATCH, "_deliver_followup") as deliver:
+            self.assertTrue(WATCH._ensure_supervisor(self.store))
+            await WATCH._SUPERVISOR_TASK
+        deliver.assert_not_awaited()
+
     async def test_wake_during_snapshot_discards_stale_result(self) -> None:
         reads = []
 

@@ -407,7 +407,7 @@ Chained calls (including file and hybrid modes), GPT Live, Grok Live and ElevenL
 can end after a mutual goodbye. With both sides of a completed exchange available, the
 bridge asks the Hermes text model to classify that pair, then waits for the final audio
 and two seconds of quiet. New speech cancels the close. Silence, missing transcripts or a
-failed check never trigger it. Gemini's transcript handling requires an isolated session.
+failed check never trigger it.
 Gemini Live is unavailable on Hermes versions that lock grant instructions and tools. GPT and
 ElevenLabs Live require grants without private profile voice instructions. `auto` skips incompatible
 engines before dialing. Cache local speech models first; KittenTTS/NeuTTS require `HF_HUB_OFFLINE=1`.

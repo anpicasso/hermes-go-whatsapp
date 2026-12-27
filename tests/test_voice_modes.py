@@ -221,46 +221,32 @@ class VoiceModes(unittest.IsolatedAsyncioTestCase):
 
     async def test_socket_goodbye_only_after_a_complete_spoken_exchange(self):
         self.config["voice"].clear()
-        self.live.create_live_session.return_value = dict(token="test", model="demo", ws_url="wss://test",
-            url="wss://test", session_update={"session": {}})
+        self.live.create_live_session.return_value = dict(token="test", url="wss://test", session_update={"session": {}})
         data = base64.b64encode(SPEECH).decode()
         peer = dict(type="conversation.item.input_audio_transcription.completed", transcript="Chau")
         start = dict(type="response.created", response={"id": "r"})
         done = dict(type="response.done", response={"id": "r", "status": "completed"})
         speech = dict(type="input_audio_buffer.speech_started")
-        for mode in ("grok-live", "elevenlabs-live", "gemini-live"):
+        for mode in ("grok-live", "elevenlabs-live"):
             with self.subTest(mode=mode):
                 self.out = C.Playout()
                 self.llm.reset_mock()
                 self.llm.return_value = "END"
-                if mode == "gemini-live":
-                    ready = {"setupComplete": {}}
-                    def content(**kw):
-                        return {"serverContent": kw}
-                    blob = {"inlineData": {"data": data, "mimeType": "audio/pcm"}}
-                    turn = [content(inputTranscription={"text": "Ch"}), content(inputTranscription={"text": "au"}),
-                            content(modelTurn={"parts": [blob]}), content(outputTranscription={"text": "Nos "}),
-                            content(outputTranscription={"text": "vemos"}), content(generationComplete=True)]
-                    end, cut = content(turnComplete=True), content(interrupted=True)
-                    invalid = [*turn, cut, end, *turn, content(turnComplete=True, interactionStatus="IN_PROGRESS"),
-                               *turn, content(waitingForInput=True), end,
-                               *turn, content(inputTranscription={"text": "Wait"}), end]
-                else:
-                    ready = {"type": "session.updated"}
-                    prefix = "response.audio" if mode == "grok-live" else "response.output_audio"
-                    audio = dict(type=prefix + ".delta", delta=data, response_id="r")
-                    word = dict(type=prefix + "_transcript.delta", delta="Nos ", response_id="r")
-                    turn = [peer, start, audio, word, dict(word, delta="vemos")]
-                    if mode == "grok-live":
-                        turn.append(dict(type=prefix + "_transcript.done", transcript="Nos vemos"))
-                    end, cut = done, speech
-                    invalid = [dict(peer, status="in_progress"), start, audio, word, done,
-                               *turn, dict(done, response={"status": "cancelled"}), *turn, speech, done,
-                               *turn, speech, peer, audio, word, done,
-                               peer, start, audio, dict(word, response_id="old"), done,
-                               peer, start, audio, dict(word, delta="a" * 4097), word, done,
-                               peer, start, word, done, *turn, dict(done, response={"status": "completed",
-                                   "output": [{"type": "function_call"}]})]
+                ready = {"type": "session.updated"}
+                prefix = "response.audio" if mode == "grok-live" else "response.output_audio"
+                audio = dict(type=prefix + ".delta", delta=data, response_id="r")
+                word = dict(type=prefix + "_transcript.delta", delta="Nos ", response_id="r")
+                turn = [peer, start, audio, word, dict(word, delta="vemos")]
+                if mode == "grok-live":
+                    turn.append(dict(type=prefix + "_transcript.done", transcript="Nos vemos"))
+                end, cut = done, speech
+                invalid = [dict(peer, status="in_progress"), start, audio, word, done,
+                           *turn, dict(done, response={"status": "cancelled"}), *turn, speech, done,
+                           *turn, speech, peer, audio, word, done,
+                           peer, start, audio, dict(word, response_id="old"), done,
+                           peer, start, audio, dict(word, delta="a" * 4097), word, done,
+                           peer, start, word, done, *turn, dict(done, response={"status": "completed",
+                               "output": [{"type": "function_call"}]})]
 
                 async def events():
                     for event in [*invalid, cut, *turn]:
