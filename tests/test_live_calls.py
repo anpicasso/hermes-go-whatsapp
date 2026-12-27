@@ -328,6 +328,7 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(R.GowaError):
                 V.resolve(self.ctx)
 
+    @patch.dict(sys.modules, {"websockets.exceptions": Obj(ConnectionClosedError=ConnectionError)})
     async def test_slow_provider_keeps_only_recent_audio(self):
         ws = MagicMock(send=AsyncMock(), recv=AsyncMock(return_value="ready"))
         async def frames():
