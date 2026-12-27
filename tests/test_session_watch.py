@@ -359,6 +359,20 @@ class SessionWatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(retry["ok"])
         self.assertIn("already delivered", retry["error"])
 
+    async def test_wake_during_snapshot_discards_stale_result(self) -> None:
+        reads = []
+
+        async def snapshot(fn):
+            reads.append(fn)
+            if len(reads) == 1:
+                WATCH._SUPERVISOR_WAKE.set()  # A watch was armed during an empty read.
+            return None
+
+        with mock.patch.object(WATCH.asyncio, "to_thread", side_effect=snapshot):
+            self.assertTrue(WATCH._ensure_supervisor(self.store))
+            await WATCH._SUPERVISOR_TASK
+        self.assertEqual(reads, [WATCH._active_watch, WATCH._active_watch])
+
     async def test_fake_clock_advance_fires_the_pending_followup(self) -> None:
         clock = {"now": time.time()}
         with mock.patch.object(WATCH, "_now", side_effect=lambda: clock["now"]), \

@@ -818,7 +818,7 @@ def _ensure_supervisor(store: Any) -> bool:
         return True
     if _SUPERVISOR_WAKE is None:
         _SUPERVISOR_WAKE = asyncio.Event()
-    coro = _supervise(store)
+    coro = _supervise(store, _SUPERVISOR_WAKE)
     try:
         spawn = getattr(_CTX, "spawn_task", None)
         if callable(spawn):
@@ -878,12 +878,7 @@ def _wake_supervisor() -> None:
         pass
 
 
-async def _sleep_until(seconds: float) -> None:
-    global _SUPERVISOR_WAKE
-    if _SUPERVISOR_WAKE is None:
-        _SUPERVISOR_WAKE = asyncio.Event()
-    event = _SUPERVISOR_WAKE
-    event.clear()
+async def _sleep_until(seconds: float, event: asyncio.Event) -> None:
     try:
         await asyncio.wait_for(event.wait(), timeout=max(0.0, seconds))
     except asyncio.TimeoutError:
@@ -940,25 +935,28 @@ async def _deliver_followup(watch: sqlite3.Row, store: Any) -> None:
             _wake_supervisor()
 
 
-async def _supervise(store: Any) -> None:
+async def _supervise(store: Any, wake: asyncio.Event) -> None:
     """One task owns follow-up timing while any watch is active."""
     try:
         while True:
             if not _enabled():
                 return
+            wake.clear()  # A wake during the threaded read invalidates even an empty result.
             row = await asyncio.to_thread(_active_watch)
+            if wake.is_set():
+                continue
             if row is None:
                 return
             now = _now()
             if row["followup_state"] == "pending" and row["followup_due"] is not None:
                 remaining = float(row["followup_due"]) - now
                 if remaining > 0:
-                    await _sleep_until(remaining)
+                    await _sleep_until(remaining, wake)
                     continue
                 await _deliver_followup(row, store)
                 continue
             remaining = max(0.0, float(row["expires_at"]) - now)
-            await _sleep_until(min(FOLLOWUP_POLL_SECONDS, remaining))
+            await _sleep_until(min(FOLLOWUP_POLL_SECONDS, remaining), wake)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
