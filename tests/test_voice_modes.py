@@ -273,6 +273,14 @@ class VoiceModes(unittest.IsolatedAsyncioTestCase):
                 delegate("second")
                 await self.until(lambda: channel.send.call_count > initial + 2)
                 if protocol == "frameless_bidi":
+                    track = pc.addTrack.call_args.args[0]
+                    parts = [bytes([i]) * 640 for i in (1, 2, 3)]
+                    self.audio.put_nowait(SILENCE)
+                    self.audio.put_nowait(b"".join(parts))
+                    async with asyncio.timeout(.5):
+                        packets = [await track.recv() for _ in range(4)]
+                    self.assertEqual([p.pts for p in packets], [0, 320, 640, 960])
+                    self.assertEqual([p.planes[0].update.call_args.args[0] for p in packets], parts + [bytes(640)])
                     with patch.object(self.ctx.llm, "acomplete", AsyncMock(return_value="END")) as classify:
                         for role, text in (("user", "Chau"), ("assistant", "Nos vemos")):
                             receive(json.dumps({"type": "turn.done", "turn": {"role": role, "transcript": text}}))
@@ -286,18 +294,26 @@ class VoiceModes(unittest.IsolatedAsyncioTestCase):
                     receive('{"type":"session.closed"}')
                 else:
                     closed = next(c.args[1] for c in channel.on.call_args_list if c.args[0] == "close")
-                    closed()
+                    async def burst():
+                        pc.getReceivers.return_value[0].track.recv = asyncio.Event().wait
+                        closed()
+                        return [Obj(planes=[pcm], samples=len(pcm) // 2)
+                                for pcm in [SILENCE] * 60 + [SPEECH, SILENCE, SPEECH]]
+                    pc.getReceivers.return_value[0].track.recv = burst
+                    av.AudioResampler.return_value.resample.side_effect = lambda frames: frames
 
             pc.setRemoteDescription = connect
             rtc = Obj(AudioStreamTrack=object, RTCConfiguration=Mock(), RTCPeerConnection=lambda cfg: pc,
                       RTCSessionDescription=Mock())
-            with patch.dict(sys.modules, {"aiortc": rtc, "av": Obj(AudioResampler=Mock())}):
+            av = Obj(AudioResampler=Mock(), AudioFrame=lambda **kw: Obj(**kw, planes=[Mock()]))
+            with patch.dict(sys.modules, {"aiortc": rtc, "av": av}):
                 await asyncio.wait_for(V.converse(self.ctx, "gpt-live", self.audio, self.out, instructions), 2)
             *policy, greeting, answer, failure, close = [json.loads(c.args[0]) for c in channel.send.call_args_list]
             self.assertEqual(self.llm.await_count, 3)
             self.assertEqual(self.llm.await_args_list[1].args[0][-1], {"role": "user", "content": "¿Qué día?"})
             self.assertNotIn("private error", str(failure))
             if protocol == "frameless_bidi":
+                self.assertEqual(self.out.data, 2 * SILENCE + SPEECH + SILENCE + SPEECH)
                 chunks = [event["content"][0]["text"] for event in policy]
                 self.assertTrue(all(len(text.encode()) <= 500 for text in chunks))
                 self.assertEqual("".join(chunks), V._policy(instructions))

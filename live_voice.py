@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from . import GowaError, reminders
-from .live_calls import has_voice, race, socket
+from .live_calls import FRAME, has_voice, race, socket
 
 _POLICY = ("You are an AI assistant on a WhatsApp call with a third party. Introduce yourself as AI. "
            "Converse briefly in their language. No tools, delegation, account access or actions. "
@@ -441,10 +441,22 @@ async def _webrtc(ctx, audio, out, instructions=""):
 
     class PeerAudio(AudioStreamTrack):
         pts = 0
+        tick = 0.0
+        remaining = b""
 
         async def recv(self):
             await configured.wait()
-            data = await audio.get()
+            # One 20 ms Opus packet per RTP timestamp, even when WhatsApp suppresses silence.
+            now = time.monotonic()
+            if self.tick > now:
+                await asyncio.sleep(self.tick - now)
+            now = time.monotonic()
+            self.tick = (now if now - self.tick >= .020 else self.tick) + .020
+            if not self.remaining and not audio.empty():
+                self.remaining = audio.get_nowait()
+                while not self.pts and not audio.empty() and not has_voice(self.remaining, out.threshold):
+                    self.remaining = audio.get_nowait()
+            data, self.remaining = self.remaining[:640] or bytes(640), self.remaining[640:]
             frame = av.AudioFrame(format="s16", layout="mono", samples=len(data) // 2)
             frame.planes[0].update(data)
             frame.sample_rate, frame.time_base, frame.pts = 16000, Fraction(1, 16000), self.pts
@@ -580,10 +592,17 @@ async def _webrtc(ctx, audio, out, instructions=""):
     async def receive(track):
         async with asyncio.timeout(10):
             await configured.wait()
-        converter = av.AudioResampler(format="s16", layout="mono", rate=16000)
+        converter = av.AudioResampler(format="s16", layout="mono", rate=16000, frame_size=FRAME // 2)
+        priming = True
         while True:
             for frame in converter.resample(await track.recv()):
-                out.push(bytes(frame.planes[0])[:frame.samples * 2])
+                pcm = bytes(frame.planes[0])[:frame.samples * 2]
+                # GOWA already played the startup silence. Keep only two frames for jitter.
+                if priming:
+                    priming = not any(pcm)
+                    if priming and len(out.data) >= 2 * FRAME:
+                        continue
+                out.push(pcm)
 
     try:
         await pc.setLocalDescription(await pc.createOffer())
