@@ -39,7 +39,11 @@ def _config(key: str, default: Any) -> Any:
 
 
 def _base_url() -> str:
-    raw = str(_config("base_url", "http://127.0.0.1:3000")).strip().rstrip("/")
+    return _validate_base(_config("base_url", "http://127.0.0.1:3000"))
+
+
+def _validate_base(value: str) -> str:
+    raw = str(value).strip().rstrip("/")
     parsed = urlsplit(raw)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise GowaError("base_url must be an http(s) origin")
@@ -149,18 +153,21 @@ def _read(req: Request, timeout: float, limit: int) -> bytes:
 
 
 def _request(method: str, path: str, body: dict[str, Any] | None = None, *, login: bool = False) -> Any:
-    data = None if body is None else json.dumps(body).encode("utf-8")
-    headers = {"Accept": "application/json", **({"Content-Type": "application/json"} if data is not None else {})}
+    return _rest(method, _base_url() + "/" + path.lstrip("/"), body, timeout=_timeout(login))
+
+
+def _rest(method: str, url: str, body: dict[str, Any] | bytes | None = None, *,
+          headers: dict[str, str] | None = None, timeout: float) -> Any:
+    headers = {"Accept": "application/json", **(headers or {})}
+    data = body
+    if isinstance(body, dict):
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
     auth_header = _auth_header()
     if auth_header:
         headers["Authorization"] = auth_header
-    req = Request(
-        _base_url() + "/" + path.lstrip("/"),
-        data=data,
-        method=method,
-        headers=headers,
-    )
-    raw = _read(req, _timeout(login), _MAX_JSON)
+    req = Request(url, data=data, method=method, headers=headers)
+    raw = _read(req, timeout, _MAX_JSON)
     if not raw:
         return None
     try:
@@ -338,7 +345,7 @@ REMOVE_SCHEMA = {
 def register(ctx: Any) -> None:
     global _CTX
     _CTX = ctx
-    from . import session_watch
+    from . import reminders, session_watch
 
     session_watch.configure(ctx)
     if callable(getattr(ctx, "on_unload", None)):
@@ -354,6 +361,8 @@ def register(ctx: Any) -> None:
         ("gowa_devices", DEVICES_SCHEMA, _devices, "List or inspect GOWA WhatsApp device slots", "📱"),
         ("gowa_device_login", LOGIN_SCHEMA, _device_login, "Provision and pair a GOWA WhatsApp device", "🔗"),
         ("gowa_device_remove", REMOVE_SCHEMA, _device_remove, "Irreversibly remove a GOWA WhatsApp device", "🗑️"),
+        ("gowa_call_reminder", reminders.SCHEMA, lambda args: reminders.schedule(ctx, args),
+         "Schedule one outbound WhatsApp voice reminder", "☎️"),
     ):
         ctx.register_tool(name=name, toolset="gowa", schema=schema, handler=_safe(handler), description=description, emoji=emoji)
     ctx.register_tool(name="gowa_watch", toolset="gowa", schema=session_watch.WATCH_SCHEMA,

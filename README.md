@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/anpicasso/hermes-go-whatsapp/actions/workflows/ci.yml/badge.svg)](https://github.com/anpicasso/hermes-go-whatsapp/actions/workflows/ci.yml)
 
-A Hermes Agent `go-whatsapp` plugin that connects an existing [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice) server or installs a pinned local one, registers its native MCP endpoint, and adds the device-management operations that MCP does not expose.
+A Hermes Agent `go-whatsapp` plugin that connects an existing [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice) server or installs a pinned local one, registers its native MCP endpoint, and adds device management, opt-in voice reminders and a same-session watch.
 
 ## What it provides
 
@@ -10,10 +10,11 @@ A Hermes Agent `go-whatsapp` plugin that connects an existing [GOWA](https://git
 - `hermes gowa setup --base-url ...`: verifies and connects an existing **GOWA v10** server without downloading or installing anything.
 - For local setup, a persistent native user service bound to `127.0.0.1` with generated Basic Auth: `systemd --user`, a macOS LaunchAgent, or Windows Task Scheduler.
 - Native GOWA MCP tools for sending, messages, chats, groups, users, schedules, session status, and newsletters.
-- Three Hermes tools for the REST gaps:
+- Hermes tools for the REST gaps:
   - `gowa_devices` — list or inspect device slots.
   - `gowa_device_login` — create a slot if needed, then start QR or phone-code pairing.
   - `gowa_device_remove` — purge a device and request unlinking after explicit confirmation.
+  - `gowa_call_reminder` — schedule one outbound call with a fixed spoken message (disabled by default).
 - An agent-callable `gowa_watch` tool (with optional `/gowa-watch` slash command) that routes one exact GOWA webhook slot/chat into the conversation that armed it. It consumes a dedicated signed route, supports an explicit WAIT/REPORT follow-up, and never configures or replaces webhooks.
 
 The plugin does **not** supervise the daemon from Hermes' runtime. Hermes loads plugins in CLI, gateway, cron, and worker processes; tying a long-lived server to any one of them creates duplicate-process and orphan-cleanup problems. The one-shot setup command installs it, while the operating system's native user supervisor owns its lifetime.
@@ -26,7 +27,7 @@ Webhook configuration remains intentionally not implemented. This plugin never w
 
 ## Same-session webhook watch (opt-in, WAIT/REPORT)
 
-The watch continues the **existing Hermes conversation that armed it** instead of creating a new webhook session for every WhatsApp message. A dedicated signed Hermes route is consumed by the `pre_gateway_dispatch` hook only when its `source.chat_name` is exactly `webhook/<watch_route>`; matching events are deduplicated by `(slot, message id)` and scheduled into the arming session with `ctx.inject_message`. No LLM turn runs for the webhook itself, no HTTP server is started, and the plugin itself has no WhatsApp send path.
+The watch continues the **existing Hermes conversation that armed it** instead of creating a new webhook session for every WhatsApp message. A dedicated signed Hermes route is consumed by the `pre_gateway_dispatch` hook only when its `source.chat_name` is exactly `webhook/<watch_route>`; matching events are deduplicated by `(slot, message id)` and scheduled into the arming session with `ctx.inject_message`. No LLM turn runs for the webhook itself, no HTTP server is started, and the watch has no WhatsApp send path.
 
 ### Prerequisites (operator-owned)
 
@@ -64,7 +65,7 @@ Ask Hermes naturally: **“Listen to this WhatsApp conversation for an hour”**
 Each delivered watch message asks the **same conversation** to choose one of three outcomes:
 
 - **WAIT** — call `gowa_watch` with `action: "wait"` and the prompt's `message_id` exactly once. This arms one follow-up five minutes after the last inbound message; a newer inbound message reschedules it. After a successful registration the model replies exactly `NO_REPLY`, which the host's native response filter suppresses.
-- **REPLY** — only through the existing WhatsApp tools, and only if the user already authorized replies in this session. The plugin has no send tool.
+- **REPLY** — only through the existing WhatsApp tools, and only if the user already authorized replies in this session. The watch cannot send messages or authorize calls.
 - **REPORT** — report back in the Hermes conversation exactly as the user asked (verbatim or summary).
 
 After a reply or report, `action: "handled"` with that `message_id` closes the token and cancels any pending follow-up. `status` reports the watch reference, generation, and the exact message id of a pending, delivered, handled, or failed follow-up.
@@ -281,7 +282,8 @@ Hermes session
   └─ go-whatsapp plugin ─► GOWA REST
        ├─ gowa_devices
        ├─ gowa_device_login
-       └─ gowa_device_remove
+       ├─ gowa_device_remove
+       └─ gowa_call_reminder ─► Hermes TTS + one-shot cron ─► GOWA /call/*
 
 native user supervisor ──► owns and restarts a locally installed GOWA process
                           (systemd, launchd, or Task Scheduler; external GOWA remains externally managed)
@@ -315,6 +317,22 @@ Creates a device slot only when `create_if_missing: true`. Phone-code pairing ch
 
 Requires an exact `device_id` and `confirm: true`. Removal purges the locally stored session and chat data and asks WhatsApp to unlink the companion; upstream treats the remote unlink as best-effort, so the phone may still show a stale linked-device entry. There is no default-device fallback.
 
+### `gowa_call_reminder` (outbound only, opt-in)
+
+**Use a dedicated GOWA instance and calling account, not a personal line.** [GOWA voice calls](https://github.com/aldinokemal/go-whatsapp-web-multidevice/blob/v10.9.0/docs/voice-calls.md) are experimental. Enabling VoIP affects the whole server, including inbound signaling. The plugin never enables VoIP, answers, rejects, records or transcribes calls.
+
+1. On the dedicated server, configure authenticated GOWA v10.9.0 with `WHATSAPP_VOIP_ENABLED=true`, direct UDP (no device proxy), and FFmpeg. Check `voice_calls` and `call_media` in `/app/info`.
+2. Enable this plugin under the profile's `plugins/go-whatsapp` directory. Use a running Hermes gateway with in-process plugin TTS, local `ffmpeg` on PATH, and `cronjob_manage` allowed in the session. Set `reminder_device_id` to the logged-in slot and `reminder_phone` to a **different**, consenting recipient, e.g. `"+15555550102"`. The tool cannot choose either number.
+3. Ask for a call, a time with timezone and the exact message. Example tool arguments:
+
+```json
+{"at":"2030-04-08T09:00:00-05:00","message":"Your appointment starts in ten minutes.","confirm":true}
+```
+
+Hermes renders one clip up front (1–1000 printable characters, up to 120 seconds). A one-shot, script-only Hermes cron job checks the account, recipient, clip and call state again. It dials once, queues playback for when the peer answers, then hangs up only its own call. No LLM runs at call time. A busy device, changed route or delay over two minutes skips the call. No automatic redial. Playback completion does not prove the recipient heard it.
+
+Use `cronjob_manage` with `action: remove` and the returned `job_id` to cancel **before** execution. To reschedule, cancel and create a new reminder at a different instant; one slot per second per profile. The script and private WAV live under `$HERMES_HOME/scripts/gowa-reminders/`. The worker consumes the WAV before dialing; expired files (including canceled clips) are pruned on the next scheduling request. Normal Hermes TTS cache and transcript retention still apply.
+
 ## Intentionally not exposed
 
 The REST API is larger than the native MCP surface, but more tools are not automatically better. This plugin does not expose:
@@ -337,6 +355,8 @@ plugins:
       settings:
         base_url: http://127.0.0.1:49152  # setup writes the selected or external URL
         timeout_seconds: 15
+        reminder_device_id: ""             # dedicated sender slot; empty disables reminder calls
+        reminder_phone: ""                 # fixed consenting recipient; quote the international number
         watch_enabled: false               # opt-in; see the same-session watch section
         watch_route: gowa-session-watch    # exact route name; no other route is consumed
       allow_gateway_injection: false       # separate permission required to schedule into a session

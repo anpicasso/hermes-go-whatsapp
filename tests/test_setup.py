@@ -154,12 +154,12 @@ class PluginTests(unittest.TestCase):
             with self.assertRaisesRegex(PLUGIN.GowaError, "invalid"):
                 PLUGIN._auth_header()
 
-    def test_registration_includes_four_tools_and_setup_cli(self) -> None:
+    def test_registration_includes_five_tools_and_setup_cli(self) -> None:
         context = FakeContext()
         PLUGIN.register(context)
         self.assertEqual(
             context.tools,
-            ["gowa_devices", "gowa_device_login", "gowa_device_remove", "gowa_watch"],
+            ["gowa_devices", "gowa_device_login", "gowa_device_remove", "gowa_call_reminder", "gowa_watch"],
         )
         self.assertEqual(context.commands, ["gowa"])
         self.assertEqual(context.slash_commands, ["gowa-watch"])

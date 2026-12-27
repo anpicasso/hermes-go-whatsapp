@@ -474,7 +474,7 @@ class SessionWatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_registration_wires_real_hook_and_slash_command(self) -> None:
         context = FakeContext(self.temp.name, watch_enabled=True)
         PLUGIN.register(context)
-        self.assertEqual(context.tools, ["gowa_devices", "gowa_device_login", "gowa_device_remove", "gowa_watch"])
+        self.assertEqual(context.tools, ["gowa_devices", "gowa_device_login", "gowa_device_remove", "gowa_call_reminder", "gowa_watch"])
         self.assertEqual(context.cli_commands, ["gowa"])
         self.assertEqual(context.slash_commands, ["gowa-watch"])
         self.assertEqual([(name, cb) for name, cb in context.hooks], [("pre_gateway_dispatch", WATCH.pre_gateway_dispatch)])
