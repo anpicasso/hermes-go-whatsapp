@@ -85,6 +85,14 @@ CREATE TABLE IF NOT EXISTS deliveries (
     at REAL NOT NULL,
     PRIMARY KEY (slot, message_id)
 );
+CREATE TABLE IF NOT EXISTS call_receipts (
+    slot TEXT NOT NULL,
+    cid TEXT NOT NULL,
+    state TEXT NOT NULL,
+    expires REAL NOT NULL,
+    details TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (slot, cid)
+);
 """
 
 # Columns added after the first released schema. ALTER TABLE ADD COLUMN is the lazy
@@ -203,6 +211,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
     for name, ddl in _ADDED_COLUMNS.items():
         if name not in columns:
             conn.execute(f"ALTER TABLE watch ADD COLUMN {name} {ddl}")
+    # Older gateways could stop after scheduling but before recording acceptance.
+    conn.execute("UPDATE watch SET followup_state = 'uncertain', followup_due = NULL WHERE followup_state = 'delivering'")
 
 
 def _connect() -> sqlite3.Connection:
@@ -302,8 +312,9 @@ def _followup_status(row: sqlite3.Row) -> str:
         )
     if state == "delivered":
         return f"follow-up delivered for message {message_id} (generation {generation})"
-    if state == "delivering":
-        return f"follow-up delivery in progress for message {message_id} (generation {generation})"
+    if state == "uncertain":
+        return (f"follow-up delivery uncertain for message {message_id} (generation {generation}); "
+                "check this session, no automatic retry")
     if state == "failed":
         return (
             f"follow-up FAILED for message {message_id} (generation {generation}) "
@@ -385,18 +396,12 @@ def _active_watch() -> sqlite3.Row | None:
             raise
 
 
-def _drop_watch(session_key: str, session_id: str) -> None:
+def _drop_watch(watch: sqlite3.Row) -> None:
     with _db() as conn:
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            conn.execute(
-                "DELETE FROM watch WHERE id = 1 AND session_key = ? AND session_id = ?",
-                (session_key, session_id),
-            )
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        conn.execute(
+            "DELETE FROM watch WHERE id = 1 AND watch_ref = ? AND session_key = ? AND session_id = ?",
+            (watch["watch_ref"], watch["session_key"], watch["session_id"]),
+        )
 
 
 def _claim(slot: str, chat: str, message_id: str, watch: sqlite3.Row) -> bool:
@@ -460,7 +465,7 @@ def _mark_scheduled(slot: str, chat: str, message_id: str, generation: int) -> N
                 (slot, message_id),
             )
             state = str(row["followup_state"] or "none")
-            if state in {"pending", "delivering"}:
+            if state == "pending":
                 followup_state = "pending"
                 due = now + FOLLOWUP_SECONDS
                 followup_message_id = message_id
@@ -515,6 +520,8 @@ def arm_followup(session_key: str, session_id: str, message_id: Any) -> dict[str
             same = row["followup_message_id"] == mid
             if state == "delivered" and same:
                 raise WatchError("a follow-up was already delivered for this message; wait for a newer inbound message")
+            if state == "uncertain" and same:
+                raise WatchError("follow-up delivery is uncertain; check this session before marking it handled")
             if state == "handled" and same:
                 raise WatchError("this message was already handled; wait for a newer inbound message")
             if state == "failed" and same:
@@ -578,8 +585,6 @@ def mark_handled(session_key: str, session_id: str, message_id: Any) -> str:
                 raise WatchError(
                     f"stale follow-up token; pending message is {row['followup_message_id']}"
                 )
-            if state == "delivering" and row["followup_message_id"] == mid:
-                raise WatchError("the follow-up is being delivered; retry handled after it completes")
             conn.execute(
                 "UPDATE watch SET followup_state = 'handled', followup_due = NULL, "
                 "followup_message_id = ?, followup_generation = ?, followup_attempts = 0 WHERE id = 1",
@@ -593,87 +598,36 @@ def mark_handled(session_key: str, session_id: str, message_id: Any) -> str:
     return f"handled message {mid} (generation {int(row['generation'])})"
 
 
-def _claim_followup(generation: int, message_id: str) -> sqlite3.Row | None:
+def _claim_followup(watch: sqlite3.Row) -> bool:
+    # Persist the ambiguous outcome before crossing the non-transactional injection boundary.
     now = _now()
     with _db() as conn:
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = _read_watch(conn, now)
-            if row is None:
-                conn.rollback()
-                return None
-            if int(row["generation"]) != int(generation):
-                conn.rollback()
-                return None
-            if row["followup_state"] != "pending" or row["followup_message_id"] != message_id:
-                conn.rollback()
-                return None
-            if row["followup_due"] is None or float(row["followup_due"]) > now:
-                conn.rollback()
-                return None
-            conn.execute(
-                "UPDATE watch SET followup_state = 'delivering', "
-                "followup_attempts = followup_attempts + 1 WHERE id = 1"
-            )
-            conn.commit()
-            return row
-        except Exception:
-            conn.rollback()
-            raise
+        return conn.execute(
+            "UPDATE watch SET followup_state = 'uncertain', followup_due = NULL, "
+            "followup_attempts = followup_attempts + 1 WHERE id = 1 AND watch_ref = ? AND generation = ? "
+            "AND followup_message_id = ? AND followup_attempts = ? AND followup_state = 'pending' "
+            "AND followup_due <= ? AND expires_at > ?",
+            (watch["watch_ref"], watch["generation"], watch["followup_message_id"], watch["followup_attempts"], now, now),
+        ).rowcount == 1
 
 
-def _finish_followup(generation: int, message_id: str, state: str) -> None:
+def _finish_followup(watch: sqlite3.Row, state: str) -> str:
+    attempts = int(watch["followup_attempts"]) + 1
+    due = None
+    if state == "cancelled":  # Before injection: restore the original deadline and attempt budget.
+        state, due, attempts = "pending", watch["followup_due"], attempts - 1
+    elif state == "retry":
+        if attempts >= FOLLOWUP_MAX_ATTEMPTS:
+            state = "failed"
+        else:
+            state, due = "pending", _now() + FOLLOWUP_RETRY_SECONDS
     with _db() as conn:
-        conn.execute(
-            "UPDATE watch SET followup_state = ?, followup_due = NULL "
-            "WHERE id = 1 AND generation = ? AND followup_message_id = ? AND followup_state = 'delivering'",
-            (state, int(generation), message_id),
+        updated = conn.execute(
+            "UPDATE watch SET followup_state = ?, followup_due = ?, followup_attempts = ? "
+            "WHERE id = 1 AND watch_ref = ? AND generation = ? AND followup_message_id = ? AND followup_state = 'uncertain'",
+            (state, due, attempts, watch["watch_ref"], watch["generation"], watch["followup_message_id"]),
         )
-
-
-def _retry_followup(generation: int, message_id: str) -> str:
-    now = _now()
-    with _db() as conn:
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            row = _read_watch(conn, now)
-            if row is None or int(row["generation"]) != int(generation) or row["followup_message_id"] != message_id:
-                conn.commit()
-                return "stale"
-            if row["followup_state"] != "delivering":
-                conn.commit()
-                return "stale"
-            attempts = int(row["followup_attempts"])
-            if attempts >= FOLLOWUP_MAX_ATTEMPTS:
-                conn.execute(
-                    "UPDATE watch SET followup_state = 'failed', followup_due = NULL WHERE id = 1"
-                )
-                state = "failed"
-            else:
-                conn.execute(
-                    "UPDATE watch SET followup_state = 'pending', followup_due = ? WHERE id = 1",
-                    (now + FOLLOWUP_RETRY_SECONDS,),
-                )
-                state = "pending"
-            conn.commit()
-            return state
-        except Exception:
-            conn.rollback()
-            raise
-
-
-def _followup_current(generation: int, message_id: str) -> bool:
-    """True only while the claimed follow-up still owns the watch row."""
-    try:
-        row = _active_watch()
-    except Exception:
-        return False
-    return bool(
-        row is not None
-        and int(row["generation"]) == int(generation)
-        and row["followup_state"] == "delivering"
-        and row["followup_message_id"] == message_id
-    )
+        return state if updated.rowcount else "stale"
 
 
 def _internal_notification(text: str) -> str:
@@ -886,53 +840,47 @@ async def _sleep_until(seconds: float, event: asyncio.Event) -> None:
 
 
 async def _deliver_followup(watch: sqlite3.Row, store: Any) -> None:
-    generation = int(watch["generation"])
-    message_id = str(watch["followup_message_id"])
-    claimed = await asyncio.to_thread(_claim_followup, generation, message_id)
-    if claimed is None:
-        return
+    entry = None
+    if store is not None:
+        try:
+            entry = await asyncio.to_thread(store.lookup_by_session_key, watch["session_key"])
+        except Exception as exc:
+            logger.warning("gowa watch: follow-up session lookup failed (%s)", type(exc).__name__)
+        else:
+            if getattr(entry, "session_id", "") != watch["session_id"]:
+                await asyncio.to_thread(_drop_watch, watch)
+                logger.info("gowa watch: stopped (bound session gone or changed)")
+                return
+
+    # Cancelling to_thread does not stop its SQLite write. Undo only our own claim.
+    claim = asyncio.create_task(asyncio.to_thread(_claim_followup, watch))
+    try:
+        if not await asyncio.shield(claim):
+            return
+    except asyncio.CancelledError:
+        if await claim:
+            await asyncio.to_thread(_finish_followup, watch, "cancelled")
+        raise
     if store is None:
-        await asyncio.to_thread(_finish_followup, generation, message_id, "failed")
+        await asyncio.to_thread(_finish_followup, watch, "failed")
         logger.warning("gowa watch: follow-up failed (session store unavailable)")
         return
-    try:
-        entry = await asyncio.to_thread(store.lookup_by_session_key, claimed["session_key"])
-    except Exception as exc:
-        logger.warning("gowa watch: follow-up session lookup failed (%s)", type(exc).__name__)
-        await asyncio.to_thread(_retry_followup, generation, message_id)
-        return
-    if entry is None:
-        await asyncio.to_thread(_drop_watch, claimed["session_key"], claimed["session_id"])
-        logger.info("gowa watch: stopped (bound session is gone)")
-        return
-    if getattr(entry, "session_id", "") != claimed["session_id"]:
-        await asyncio.to_thread(_drop_watch, claimed["session_key"], claimed["session_id"])
-        logger.info("gowa watch: stopped (bound session changed, likely /new)")
-        return
-    if not await asyncio.to_thread(_followup_current, generation, message_id):
-        logger.info("gowa watch: skipped stale follow-up (watch or message changed)")
-        return
-    if _CTX is None:
-        await asyncio.to_thread(_retry_followup, generation, message_id)
+    if entry is None or _CTX is None:
+        await asyncio.to_thread(_finish_followup, watch, "retry")
         return
     try:
-        accepted = bool(
-            _CTX.inject_message(
-                _render_followup(claimed, claimed["last_message_at"]),
-                session_key=claimed["session_key"],
-            )
+        accepted = _CTX.inject_message(
+            _render_followup(watch, watch["last_message_at"]), session_key=watch["session_key"],
         )
     except Exception as exc:
-        accepted = False
-        logger.warning("gowa watch: follow-up injection failed (%s)", type(exc).__name__)
-    if accepted:
-        await asyncio.to_thread(_finish_followup, generation, message_id, "delivered")
+        logger.warning("gowa watch: follow-up delivery uncertain (%s); not retrying", type(exc).__name__)
+        return
+    if accepted is True:
+        await asyncio.to_thread(_finish_followup, watch, "delivered")
         logger.info("gowa watch: follow-up delivered into the armed session")
-    else:
-        state = await asyncio.to_thread(_retry_followup, generation, message_id)
+    elif accepted is False:
+        state = await asyncio.to_thread(_finish_followup, watch, "retry")
         logger.warning("gowa watch: follow-up injection refused (%s)", state)
-        if state == "pending":
-            _wake_supervisor()
 
 
 async def _supervise(store: Any, wake: asyncio.Event) -> None:
@@ -1017,7 +965,7 @@ async def _handle(event: Any, session_store: Any) -> None:
         logger.info("gowa watch: ignored (bound session is gone)")
         return
     if getattr(entry, "session_id", "") != watch["session_id"]:
-        await asyncio.to_thread(_drop_watch, watch["session_key"], watch["session_id"])
+        await asyncio.to_thread(_drop_watch, watch)
         logger.info("gowa watch: stopped (bound session changed, likely /new)")
         return
 

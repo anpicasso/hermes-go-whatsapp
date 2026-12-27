@@ -154,15 +154,15 @@ class PluginTests(unittest.TestCase):
             with self.assertRaisesRegex(PLUGIN.GowaError, "invalid"):
                 PLUGIN._auth_header()
 
-    def test_registration_includes_five_tools_and_setup_cli(self) -> None:
+    def test_registration_includes_six_tools_and_setup_cli(self) -> None:
         context = FakeContext()
         PLUGIN.register(context)
         self.assertEqual(
             context.tools,
-            ["gowa_devices", "gowa_device_login", "gowa_device_remove", "gowa_call_reminder", "gowa_watch"],
+            ["gowa_devices", "gowa_device_login", "gowa_device_remove", "gowa_call_reminder", "gowa_call", "gowa_watch"],
         )
         self.assertEqual(context.commands, ["gowa"])
-        self.assertEqual(context.slash_commands, ["gowa-watch", "gowa-call"])
+        self.assertEqual(context.slash_commands, ["gowa-watch"])
         self.assertEqual(context.hooks, ["pre_gateway_dispatch"])
 
     def test_code_login_validates_before_creating_and_refuses_duplicate_number(self) -> None:
@@ -299,6 +299,19 @@ class PluginTests(unittest.TestCase):
                     {"action": "code", "device_id": "work", "phone": "+15551234567"}
                 )
 
+    def test_qr_without_fchmod(self) -> None:
+        png = b"\x89PNG\r\n\x1a\nfixture"
+        ctx = mock.Mock()
+        ctx.state.data_dir = self.enterContext(tempfile.TemporaryDirectory())
+        ctx.get_config.side_effect = lambda key, default: default
+        with mock.patch.object(PLUGIN, "_CTX", ctx), mock.patch.object(PLUGIN, "_auth_header", return_value=None), \
+                mock.patch.object(PLUGIN, "_read", return_value=png), mock.patch.object(PLUGIN, "os", wraps=os) as host:
+            del host.fchmod
+            qr = Path(PLUGIN._download_qr("http://127.0.0.1:3000/qr"))
+        self.assertEqual(qr.read_bytes(), png)
+        if os.name != "nt":
+            self.assertEqual(qr.stat().st_mode & 0o777, 0o600)
+
     def test_login_refuses_to_pair_an_already_linked_slot(self) -> None:
         def request(method: str, path: str, body=None, *, login: bool = False):
             if method == "GET" and path == "/devices/personal":
@@ -351,11 +364,17 @@ class InstallerTests(unittest.TestCase):
     def test_setup_reuses_one_registration_and_rejects_conflicts(self) -> None:
         base = "http://127.0.0.1:3456"
         server = {"url": base + "/mcp"}
-        for name in ("gowa-mcp", "gowa", "custom"):
-            self.assertEqual(INSTALLER._mcp_key({name: server}, base), "mcp_servers." + name)
-        for entries in ({"gowa": server, "gowa-mcp": server}, {"gowa-mcp": {"url": "other"}}):
+        slash = {"url": base + "/mcp/"}
+        for name in ("gowa-mcp", "custom"):
+            self.assertEqual(INSTALLER._mcp_key({name: slash}, base), "mcp_servers." + name)
+        for entries in ({"one": server, "two": slash}, {"gowa-mcp": {"url": "other"}}):
             with self.assertRaises(INSTALLER.SetupError):
                 INSTALLER._mcp_key(entries, base)
+        with self.assertRaisesRegex(INSTALLER.SetupError, "rename.*gowa-mcp"):
+            INSTALLER._mcp_key({"gowa": server}, base)
+        for flags in ({"enabled": False}, {"disabled": True}, {"enabled": "off"}, {"disabled": "yes"}):
+            with self.assertRaisesRegex(INSTALLER.SetupError, "disabled.*hermes mcp enable custom"):
+                INSTALLER._mcp_key({"custom": {**slash, **flags}}, base)
 
     def test_hermes_configuration_uses_secret_placeholder(self) -> None:
         writes: list[tuple[str, str, bool]] = []

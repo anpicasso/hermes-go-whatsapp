@@ -492,15 +492,27 @@ def _configure_files(home: Path, port: int, system: str = "Linux") -> tuple[str,
 
 def _mcp_key(servers: dict, base_url: str) -> str:
     # Reuse a single matching registration; do not shadow a different server or duplicate tools.
-    endpoint = f"{base_url}/mcp"
+    endpoint = base_url.rstrip("/") + "/mcp"
     names = [
         name for name, config in servers.items()
-        if isinstance(config, dict) and config.get("url") == endpoint
+        if isinstance(config, dict) and str(config.get("url")).strip().rstrip("/") == endpoint
     ]
     reserved = {"gowa", "gowa-mcp"}.intersection(servers)
-    if len(names) > 1 or reserved.difference(names) or (names and not re.fullmatch(r"[A-Za-z0-9_-]+", str(names[0]))):
-        raise SetupError("conflicting MCP registration; resolve the GOWA server entries before setup")
-    return "mcp_servers." + (str(names[0]) if names else "gowa-mcp")
+    if len(names) > 1 or reserved.difference(names):
+        raise SetupError("conflicting MCP registrations; keep one matching alias other than gowa and move "
+                         "unrelated servers off gowa and gowa-mcp before setup")
+    name = names[0] if names else "gowa-mcp"
+    if name == "gowa":
+        raise SetupError("mcp_servers.gowa conflicts with the gowa toolset; rename it to gowa-mcp in "
+                         "config.yaml and update MCP references before setup")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+        raise SetupError("rename the matching MCP server using only letters, digits, underscores or hyphens before setup")
+    server = servers.get(name, {})
+    if (str(server.get("enabled", True)).strip().lower() not in {"1", "true", "yes", "on"}
+            or str(server.get("disabled", False)).strip().lower() not in {"0", "false", "no", "off"}):
+        raise SetupError(f"MCP server {name} is disabled or has invalid flags; run 'hermes mcp enable {name}' "
+                         "only if intended, then retry setup")
+    return "mcp_servers." + name
 
 
 def _configure_hermes(
@@ -537,9 +549,10 @@ def _configure_hermes(
         unsetter("GOWA_AUTH_HEADER")
         unsetter(f"{mcp}.headers.Authorization")
 
+    if mcp.removeprefix("mcp_servers.") not in servers:
+        setter(f"{mcp}.url", f"{base_url}/mcp", force=True)
     for key, value in (
         ("GOWA_BASE_URL", base_url),
-        (f"{mcp}.url", f"{base_url}/mcp"),
         (f"{mcp}.connect_timeout", "15"),
         ("plugins.entries.go-whatsapp.settings.base_url", base_url),
     ):

@@ -1,5 +1,5 @@
 name: go-whatsapp
-version: 0.9.0
+version: 1.0.0
 kind: standalone
 manifest_version: 2
 requires_hermes: ">=0.23.1"
@@ -13,6 +13,7 @@ provides_tools:
   - gowa_device_login
   - gowa_device_remove
   - gowa_call_reminder
+  - gowa_call
   - gowa_watch
 provides_hooks:
   - pre_gateway_dispatch
@@ -34,22 +35,14 @@ config_schema:
     type: string
     default: ""
     description: Fixed consenting recipient, international phone number. Must differ from the calling account.
-  reminder_operator:
-    type: string
-    default: ""
-    description: Exact platform:user_id allowed to prepare and approve drafts. Empty disables drafts.
   reminder_voice:
     type: string
     default: ""
-    description: Optional trusted profile adapter name for drafts. Omit voice to use Hermes TTS.
+    description: Optional trusted profile adapter name for reminders. Omit voice to use Hermes TTS.
   call_contacts:
     type: boolean
     default: false
-    description: Allow unique saved contact names for drafts and live calls. A fixed number still restricts the peer.
-  live_operator:
-    type: string
-    default: ""
-    description: Exact platform:user_id allowed to approve each live call. Empty disables live calls.
+    description: Allow unique saved contact names for reminders and live calls. A fixed number still restricts the peer.
   live_device_id:
     type: string
     default: ""
@@ -57,7 +50,20 @@ config_schema:
   live_phone:
     type: string
     default: ""
-    description: Fixed consenting peer for live calls (quoted international number).
+    description: Fixed consenting peer for outgoing live calls (quoted international number).
+  incoming_calls:
+    type: object
+    default: {}
+    description: Incoming voice calls only via a dedicated signed webhook. Disabled by default.
+    properties:
+      enabled: {type: boolean, default: false}
+      webhook_route: {type: string, default: gowa-calls}
+      mode: {type: string, enum: [manual, auto], default: manual}
+      allowed_jids:
+        type: array
+        items: {type: string}
+        description: Exact individual JIDs, or ["*"] for all callers. Empty denies all.
+      instructions: {type: string, maxLength: 2000}
   watch_enabled:
     type: boolean
     default: false

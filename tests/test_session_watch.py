@@ -359,6 +359,66 @@ class SessionWatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(retry["ok"])
         self.assertIn("already delivered", retry["error"])
 
+    async def test_cancel_before_injection_preserves_deadline_and_attempts(self) -> None:
+        await self.hook(webhook_event())
+        loop = asyncio.get_running_loop()
+        with mock.patch.object(WATCH, "FOLLOWUP_SECONDS", 0):
+            armed = WATCH.arm_followup(KEY, SESSION, "msg-1")
+        for owner, name in ((self.store, "lookup_by_session_key"), (WATCH, "_claim_followup")):
+            original = getattr(owner, name)
+
+            def cancel_after(*args):
+                result = original(*args)
+                loop.call_soon_threadsafe(task.cancel)
+                return result
+
+            with mock.patch.object(owner, name, side_effect=cancel_after):
+                WATCH._ensure_supervisor(self.store)
+                task = WATCH._SUPERVISOR_TASK
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2)
+            row = WATCH._active_watch()
+            self.assertEqual(row["followup_state"], "pending")
+            self.assertEqual(row["followup_due"], armed["due"])
+            self.assertEqual(row["followup_attempts"], 0)
+        await WATCH._deliver_followup(row, self.store)
+        self.assertEqual(len(self.ctx.injected), 2)
+
+    async def test_interrupted_injection_cannot_rearm_or_repeat(self) -> None:
+        await self.hook(webhook_event())
+        WATCH.arm_followup(KEY, SESSION, "msg-1")
+        WATCH.shutdown()
+        with WATCH._db() as db:
+            db.execute("UPDATE watch SET followup_due = 0")
+        row = WATCH._active_watch()
+        inject = self.ctx.inject_message
+
+        def interrupted(*args, **kwargs):
+            inject(*args, **kwargs)
+            raise asyncio.CancelledError
+
+        with mock.patch.object(self.ctx, "inject_message", side_effect=interrupted):
+            with self.assertRaises(asyncio.CancelledError):
+                await WATCH._deliver_followup(row, self.store)
+        await self.hook(webhook_event(route="other"))
+        await WATCH._deliver_followup(row, self.store)
+        self.assertEqual(len(self.ctx.injected), 2)
+        self.assertIn("uncertain", WATCH.watch_status(session_key=KEY, session_id=SESSION))
+        with self.assertRaisesRegex(WATCH.WatchError, "uncertain"):
+            WATCH.arm_followup(KEY, SESSION, "msg-1")
+        self.assertIn("handled", WATCH.mark_handled(KEY, SESSION, "msg-1"))
+
+    async def test_restart_closes_old_delivering_without_resending(self) -> None:
+        await self.hook(webhook_event())
+        WATCH.arm_followup(KEY, SESSION, "msg-1")
+        WATCH.shutdown()
+        with WATCH._db() as db:
+            db.execute("UPDATE watch SET followup_state = 'delivering', followup_due = 0")
+        WATCH._INITIALIZED.discard(str(WATCH._db_path()))
+        await self.hook(webhook_event(route="other"))
+        self.assertIn("uncertain", WATCH.watch_status(session_key=KEY, session_id=SESSION))
+        self.assertEqual(len(self.ctx.injected), 1)
+
     async def test_wake_during_snapshot_discards_stale_result(self) -> None:
         reads = []
 
@@ -488,11 +548,11 @@ class SessionWatchTests(unittest.IsolatedAsyncioTestCase):
     async def test_registration_wires_real_hook_and_slash_command(self) -> None:
         context = FakeContext(self.temp.name, watch_enabled=True)
         PLUGIN.register(context)
-        self.assertEqual(context.tools, ["gowa_devices", "gowa_device_login", "gowa_device_remove", "gowa_call_reminder", "gowa_watch"])
+        self.assertEqual(context.tools, ["gowa_devices", "gowa_device_login", "gowa_device_remove", "gowa_call_reminder", "gowa_call", "gowa_watch"])
         self.assertEqual(context.cli_commands, ["gowa"])
-        self.assertEqual(context.slash_commands, ["gowa-watch", "gowa-call"])
-        self.assertEqual([(name, cb) for name, cb in context.hooks], [("pre_gateway_dispatch", WATCH.pre_gateway_dispatch)])
-        self.assertEqual(len(context.unload), 1)
+        self.assertEqual(context.slash_commands, ["gowa-watch"])
+        self.assertEqual([(name, cb) for name, cb in context.hooks], [("pre_gateway_dispatch", PLUGIN._dispatch)])
+        self.assertEqual(len(context.unload), 2)
         self.assertIs(context.unload[0], WATCH.shutdown)
 
 
@@ -519,7 +579,8 @@ class HermesDispatchIntegrationTests(unittest.IsolatedAsyncioTestCase):
         WATCH.configure(self.ctx)
         WATCH.arm_watch(SLOT, CHAT, 60, session_key=KEY, session_id=SESSION)
         self.store = FakeStore(SESSION)
-        self.manager._hooks["pre_gateway_dispatch"] = [WATCH.pre_gateway_dispatch]
+        self.enterContext(mock.patch.object(PLUGIN, "_CTX", self.ctx))
+        self.manager._hooks["pre_gateway_dispatch"] = [PLUGIN._dispatch]
 
     async def asyncTearDown(self) -> None:
         WATCH.shutdown()
@@ -532,6 +593,35 @@ class HermesDispatchIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.reset_home(self.home_token)
         if getattr(self, "temp", None) is not None:
             self.temp.cleanup()
+
+    async def test_authenticated_call_offer_is_consumed_before_agent_dispatch(self):
+        import hmac
+        from datetime import datetime, timezone
+        from gateway.platforms.webhook import WebhookAdapter
+
+        self.ctx.config.update(live_device_id=SLOT, incoming_calls=dict(enabled=True, allowed_jids=[CHAT]))
+        name = "gowa-calls"
+        route = dict(signature="github", secret="test", deliver="log")
+        adapter = object.__new__(WebhookAdapter)
+        adapter._max_body_bytes, adapter._global_secret, adapter._routes = 4096, None, {name: route}
+        gateway = SimpleNamespace(_intake_adapter_for=lambda _: adapter)
+        payload = {"call_id": "offer-1", "from": CHAT, "auto_rejected": False}
+        body = json.dumps(dict(event="call.offer", device_id=SLOT, device_jid="15555550101@s.whatsapp.net",
+                               timestamp=datetime.now(timezone.utc).isoformat(), payload=payload)).encode()
+        req = SimpleNamespace(headers={}, match_info={"route_name": name}, content_length=len(body),
+                              read=mock.AsyncMock(return_value=body))
+        req.headers["X-Hub-Signature-256"] = "sha256=" + hmac.digest(b"test", body, "sha256").hex()
+        raw, family, error = await adapter._read_authenticated_body(req, name, route)
+        self.assertEqual((family, error), ("github", None))
+        self.assertIsNone(adapter._validate_signature(req, raw + b" ", "test", "github"))
+        source = SimpleNamespace(platform="webhook", chat_name=f"webhook/{name}", user_id=f"webhook:{name}")
+        event = SimpleNamespace(source=source, raw_message=adapter._parse_body(raw), allow_gateway_control=False)
+        result = await self.ainvoke_hook("pre_gateway_dispatch", event=event, gateway=gateway, session_store=self.store)
+        self.assertEqual(result, [{"action": "skip", "reason": "gowa call webhook"}])
+        with WATCH._db() as db:
+            row = db.execute("SELECT state FROM call_receipts WHERE slot=? AND cid=?", (SLOT, "offer-1")).fetchone()
+        self.assertEqual(row[0], "manual")
+        self.assertFalse(self.ctx.tasks or self.ctx.injected)
 
     async def test_public_hook_dispatch_returns_skip_and_injects(self) -> None:
         results = await self.ainvoke_hook(

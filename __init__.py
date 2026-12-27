@@ -6,7 +6,6 @@ import os
 import re
 import secrets
 import tempfile
-from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
@@ -196,7 +195,8 @@ def _download_qr(url: str) -> str:
     # ponytail: keep one private QR per profile; add per-device files only if concurrent pairing matters.
     fd, temp_name = tempfile.mkstemp(prefix=".login-qr-", dir=target_dir)
     try:
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as handle:
             handle.write(png)
         os.replace(temp_name, target)
@@ -343,32 +343,39 @@ REMOVE_SCHEMA = {
 }
 
 
+async def _dispatch(event=None, gateway=None, **kwargs):
+    from . import live_calls, session_watch
+
+    if await live_calls.webhook(_CTX, event, gateway):
+        return {"action": "skip", "reason": "gowa call webhook"}
+    return await session_watch.pre_gateway_dispatch(event=event, gateway=gateway, **kwargs)
+
+
 def register(ctx: Any) -> None:
     global _CTX
     _CTX = ctx
     from . import live_calls, reminders, session_watch
 
     session_watch.configure(ctx)
+    live_calls._stop.clear()
     if callable(getattr(ctx, "on_unload", None)):
         ctx.on_unload(session_watch.shutdown)
-    ctx.register_hook("pre_gateway_dispatch", session_watch.pre_gateway_dispatch)
+        ctx.on_unload(live_calls.shutdown)
+    ctx.register_hook("pre_gateway_dispatch", _dispatch)
     ctx.register_command(
         "gowa-watch",
         session_watch.command,
         description="Arm, inspect, or stop one same-session GOWA webhook watch (WAIT/REPORT).",
         args_hint="start|status|stop",
     )
-    ctx.register_command(
-        "gowa-call", partial(live_calls.command, ctx),
-        description="Approve one live WhatsApp conversation with a saved or fixed contact.",
-        args_hint="start|answer [contact]",
-    )
     for name, schema, handler, description, emoji in (
         ("gowa_devices", DEVICES_SCHEMA, _devices, "List or inspect GOWA WhatsApp device slots", "📱"),
         ("gowa_device_login", LOGIN_SCHEMA, _device_login, "Provision and pair a GOWA WhatsApp device", "🔗"),
         ("gowa_device_remove", REMOVE_SCHEMA, _device_remove, "Irreversibly remove a GOWA WhatsApp device", "🗑️"),
         ("gowa_call_reminder", reminders.SCHEMA, lambda args: reminders.dispatch(ctx, args),
-         "Prepare, call or schedule a WhatsApp voice reminder", "☎️"),
+         "Prepare, call, schedule, list or cancel WhatsApp voice reminders", "☎️"),
+        ("gowa_call", live_calls.SCHEMA, lambda args: live_calls.dispatch(ctx, args),
+         "Start, answer, reject, end or check WhatsApp voice calls", "📞"),
     ):
         ctx.register_tool(name=name, toolset="gowa", schema=schema, handler=_safe(handler), description=description, emoji=emoji)
     ctx.register_tool(name="gowa_watch", toolset="gowa", schema=session_watch.WATCH_SCHEMA,
