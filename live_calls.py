@@ -412,6 +412,11 @@ async def race(*jobs):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+def has_voice(frame, threshold):
+    samples = memoryview(frame).cast("h")
+    return sum(x*x for x in samples) > threshold**2 * len(samples)
+
+
 class Playout:
     """Bounded PCM buffer. A late chunk from an interrupted TTS worker must not play."""
     def __init__(self):
@@ -419,9 +424,30 @@ class Playout:
         self.data = bytearray()
         self.generation = 0
         self.summary = ""
+        self.last_voice = self.last_peer = self.last_sound = 0.0
+        self.goodbye_after = None
+        self.threshold = 200
+
+    def received(self, frame, now):
+        # A single click delays closing; two voiced packets cancel it even before STT catches up.
+        if has_voice(frame, self.threshold):
+            if now - self.last_sound < .120:
+                self.last_peer = now
+            self.last_sound = now
+
+    def sent(self, frame, now):
+        # WebRTC sends silence too. Its final transcript can precede the actual audio by seconds.
+        if has_voice(frame, 60):
+            self.last_voice = now + .060
+        if not (self.goodbye_after is not None and self.last_peer < self.goodbye_after < self.last_voice
+                and now >= max(self.last_voice, self.last_sound) + 2):
+            return False
+        with self.lock:
+            return not any(has_voice(self.data[i:i+FRAME], 60) for i in range(0, len(self.data), FRAME))
 
     def clear(self):
         with self.lock:
+            self.goodbye_after = None
             self.generation += 1
             self.data.clear()
 
@@ -463,6 +489,8 @@ async def _bridge(ctx, base, slot, cid, token, engine, instructions="", stop=Non
             async for frame in ws:
                 if not isinstance(frame, bytes) or len(frame) != FRAME:
                     raise GowaError("Invalid GOWA audio frame")
+                if engine == "gpt-live":
+                    out.received(frame, time.monotonic())
                 # Keep the newest 960 ms during a slow provider handshake, not stale speech.
                 if audio.full():
                     audio.get_nowait()
@@ -473,9 +501,12 @@ async def _bridge(ctx, base, slot, cid, token, engine, instructions="", stop=Non
         async def speak():
             tick = time.monotonic()
             while not (stop.is_set() if stop is not None else ctx.tool_interrupted()):
-                await ws.send(out.frame())
+                frame = out.frame()
+                await ws.send(frame)
                 tick += 0.060
                 now = time.monotonic()
+                if engine == "gpt-live" and out.sent(frame, now):
+                    return "Call ended after mutual goodbye."
                 if tick <= now:
                     tick = now + 0.060  # No catch-up burst after a stalled socket.
                 await asyncio.sleep(tick - now)

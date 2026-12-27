@@ -214,6 +214,30 @@ class VoiceModes(unittest.IsolatedAsyncioTestCase):
                 await V.converse(self.ctx, engine, self.audio, self.out)
         self.live.create_live_session.assert_not_called()
 
+    async def test_mutual_goodbye_waits_for_playout_and_cancels_on_speech(self):
+        out = self.out
+        self.assertFalse(out.sent(SPEECH, 1))
+        self.assertFalse(out.sent(SILENCE, 5))  # Silence alone is not a goodbye.
+        self.llm.side_effect = ["KEEP", TimeoutError(), "END"]
+        for _ in range(2):
+            await V._check_goodbye(self.ctx, out, 6, "Thanks", "Goodbye")
+            self.assertIsNone(out.goodbye_after)
+        await V._check_goodbye(self.ctx, out, 7, "Nos vemos", "Cuídate")
+        self.assertFalse(out.sent(SILENCE, 12))  # The greeting is not the farewell.
+        self.assertFalse(out.sent(SPEECH, 13))
+        self.assertFalse(out.sent(SILENCE, 15.05))
+        out.push(SILENCE + SPEECH)
+        self.assertFalse(out.sent(out.frame(), 15.2))
+        self.assertFalse(out.sent(out.frame(), 15.26))
+        self.assertFalse(out.sent(SILENCE, 17.31))
+        self.assertTrue(out.sent(SILENCE, 17.33))
+        out.received(SPEECH, 17.34)
+        self.assertFalse(out.sent(SILENCE, 17.35))
+        self.assertTrue(out.sent(SILENCE, 19.35))
+        out.received(SPEECH, 20)
+        out.received(SPEECH, 20.06)
+        self.assertFalse(out.sent(SILENCE, 24))
+
     async def test_gpt_wire_isolated_delegation_and_clean_shutdown(self):
         self.config["voice"].clear()
         self.live.release_live_session = Mock()
@@ -248,6 +272,15 @@ class VoiceModes(unittest.IsolatedAsyncioTestCase):
                 delegate("first")
                 delegate("second")
                 await self.until(lambda: channel.send.call_count > initial + 2)
+                if protocol == "frameless_bidi":
+                    with patch.object(self.ctx.llm, "acomplete", AsyncMock(return_value="END")) as classify:
+                        for role, text in (("user", "Chau"), ("assistant", "Nos vemos")):
+                            receive(json.dumps({"type": "turn.done", "turn": {"role": role, "transcript": text}}))
+                        await self.until(lambda: self.out.goodbye_after is not None)
+                        self.assertNotIn(instructions, str(classify.await_args))
+                        self.assertEqual(self.out.summary, "Peer: Chau")
+                        receive('{"type":"input_transcript.added","item":{"text":"Espera"}}')
+                        self.assertIsNone(self.out.goodbye_after)
                 delegate("cancel-on-close")
                 if protocol == "live":
                     receive('{"type":"session.closed"}')
