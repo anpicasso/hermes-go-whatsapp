@@ -163,16 +163,20 @@ async def converse(ctx, engine, audio, out, instructions=""):
         from speech.voice.live_policy import voice_section
         voice = voice_section()
         _check_grant(engine, voice)
+        out.threshold = int(voice.get("silence_threshold", 200))
         if engine == "chained":
             await _chained(ctx, audio, out, voice, instructions)
         elif engine == "gpt-live":
-            out.threshold = int(voice.get("silence_threshold", 200))
             await _webrtc(ctx, audio, out, instructions)
         else:
-            await _realtime(engine, audio, out, instructions)
+            await _realtime(ctx, engine, audio, out, instructions)
     except Exception:
         # Provider errors (including nested task failures) can echo speech or grants.
         raise GowaError("Live voice session failed") from None
+    finally:
+        out.cancel_goodbye()
+        if out.goodbye_task:
+            await asyncio.gather(out.goodbye_task, return_exceptions=True)
 
 
 def _transcribe(media, frames):
@@ -263,13 +267,13 @@ async def _chained(ctx, audio, out, voice, instructions=""):
     from hermes_cli.config import load_config_readonly
 
     start, stream = _routes(ctx, load_config_readonly())
-    threshold = int(voice.get("silence_threshold", 200))
     end = max(1, math.ceil(float(voice.get("silence_duration", 0.6)) / 0.06))
     barge = voice.get("barge_in", True) and (start is not None or stream)
     history, notes = deque(maxlen=12), deque(maxlen=3)
     policy = {"role": "system", "content": _policy(instructions)}
 
     async def reply(stt, frames, generation):
+        started = time.monotonic()
         text = _OPENING
         if frames:
             try:
@@ -286,6 +290,9 @@ async def _chained(ctx, audio, out, voice, instructions=""):
         history.extend((turn, {"role": "assistant", "content": answer}))
         if frames:
             _note(out, notes, turn["content"])
+            # Do not infer a goodbye from a capped utterance or clipped reply.
+            if len(frames) < 500 and len(answer) < 1000 and generation == out.generation:
+                _consider_goodbye(ctx, out, started, text, answer)
 
     # ponytail: frame RMS + two-frame onset, not a second VAD model.
     preroll = deque(maxlen=4)
@@ -300,7 +307,7 @@ async def _chained(ctx, audio, out, voice, instructions=""):
                 frame = await audio.get()
                 if not barge and response and (not response.done() or out.data):
                     continue
-                speaking = has_voice(frame, threshold)
+                speaking = has_voice(frame, out.threshold)
                 if not frames:
                     preroll.append(frame)
                     voiced = voiced + 1 if speaking else 0
@@ -339,7 +346,14 @@ async def _chained(ctx, audio, out, voice, instructions=""):
         out.clear()
 
 
-async def _realtime(engine, audio, out, instructions=""):
+def _append_text(text, delta):
+    # ponytail: discard an oversized turn rather than classify a truncated quote.
+    if text is not None and isinstance(delta, str) and len(text) + len(delta) <= 4096:
+        return text + delta
+    return None
+
+
+async def _realtime(ctx, engine, audio, out, instructions=""):
     from speech.voice.live_engines import create_live_session, LiveSessionRequest
 
     gemini = engine == "gemini-live"
@@ -389,6 +403,8 @@ async def _realtime(engine, audio, out, instructions=""):
 
         async def download():
             decode = _resampler(24000, 16000)
+            peer = reply = ""
+            started = response_id = None
             async for raw in ws:
                 event = json.loads(raw)
                 kind = event.get("type")
@@ -398,20 +414,87 @@ async def _realtime(engine, audio, out, instructions=""):
                 if content.get("interrupted") or kind == "input_audio_buffer.speech_started":
                     out.clear()
                     decode = _resampler(24000, 16000)
-                if kind in {"response.audio.delta", "response.output_audio.delta"}:
-                    out.push(decode(base64.b64decode(event["delta"], validate=True)))
-                for part in content.get("modelTurn", {}).get("parts", []):
-                    blob = part.get("inlineData", {})
-                    if blob.get("mimeType", "").startswith("audio/pcm"):
-                        out.push(decode(base64.b64decode(blob["data"], validate=True)))
-                # Never dispatch a tool even if a vendor ignores the empty declarations.
-                calls = event.get("toolCall", {}).get("functionCalls", [])
-                if calls:
-                    denied = [{"id": c["id"], "name": c["name"], "response": {"error": "Unavailable on calls"}}
-                              for c in calls]
-                    await ws.send(json.dumps({"toolResponse": {"functionResponses": denied}}))
+                    peer = reply = ""
+                    started = response_id = None
+                    continue
+                if gemini:
+                    if content.keys() & {"interimInputTranscription", "inputTranscription", "outputTranscription", "modelTurn"}:
+                        out.cancel_goodbye()
+                    if "interimInputTranscription" in content or "inputTranscription" in content:
+                        # Input is unordered. Never pair late speech with a reply already underway.
+                        if started or reply:
+                            peer = None
+                        elif "inputTranscription" in content:
+                            peer = _append_text(peer, (content["inputTranscription"] or {}).get("text"))
+                    if "outputTranscription" in content:
+                        reply = _append_text(reply, (content["outputTranscription"] or {}).get("text"))
+                    for part in content.get("modelTurn", {}).get("parts", []):
+                        blob = part.get("inlineData", {})
+                        if blob.get("mimeType", "").startswith("audio/pcm"):
+                            started = started or time.monotonic()
+                            out.push(decode(base64.b64decode(blob["data"], validate=True)))
+                    # Never dispatch a tool even if a vendor ignores the empty declarations.
+                    calls = event.get("toolCall", {}).get("functionCalls", [])
+                    if calls:
+                        out.cancel_goodbye()
+                        peer = None
+                        denied = [{"id": c["id"], "name": c["name"], "response": {"error": "Unavailable on calls"}}
+                                  for c in calls]
+                        await ws.send(json.dumps({"toolResponse": {"functionResponses": denied}}))
+                    if content.get("waitingForInput"):
+                        out.cancel_goodbye()
+                        peer = None
+                    if not content.get("turnComplete"):
+                        continue
+                    complete = content.get("interactionStatus", "IDLE") == "IDLE"
+                else:
+                    response = event.get("response") if isinstance(event.get("response"), dict) else {}
+                    packet_id = event.get("response_id") or response.get("id")
+                    if kind == "response.created":
+                        out.cancel_goodbye()
+                        if response_id is not None:
+                            peer = ""
+                        started, reply, response_id = None, "", packet_id or ""
+                    elif kind in ("conversation.item.input_audio_transcription.updated",
+                                  "conversation.item.input_audio_transcription.completed"):
+                        out.cancel_goodbye()
+                        # Grok repeats 'completed' with status in_progress while the peer speaks.
+                        final = kind.endswith(".completed") and event.get("status", "completed") == "completed"
+                        peer = _append_text("", event.get("transcript")) if final and not started and not reply else ""
+                    elif response_id and packet_id and packet_id != response_id:
+                        continue  # A previous response can finish after an interruption.
+                    elif kind in ("response.audio.delta", "response.output_audio.delta"):
+                        out.cancel_goodbye()
+                        if response_id is not None:
+                            started = started or time.monotonic()
+                        out.push(decode(base64.b64decode(event["delta"], validate=True)))
+                    elif response_id is None:
+                        continue  # Never attach a late completion to the next peer turn.
+                    elif kind in ("response.audio_transcript.delta", "response.output_audio_transcript.delta"):
+                        reply = _append_text(reply, event.get("delta"))
+                    elif kind in ("response.audio_transcript.done", "response.output_audio_transcript.done"):
+                        if "transcript" in event and reply is not None:
+                            reply = _append_text("", event["transcript"])
+                    if kind != "response.done":
+                        continue
+                    items = response.get("output", [])
+                    complete = response.get("status") == "completed" and isinstance(items, list) and all(
+                        isinstance(item, dict) and item.get("type") == "message" and
+                        item.get("role", "assistant") == "assistant" and item.get("status", "completed") == "completed"
+                        for item in items)
+                if complete:
+                    _consider_goodbye(ctx, out, started, peer, reply)
+                peer = reply = ""
+                started = response_id = None
 
         await race(upload(), download())
+
+
+def _consider_goodbye(ctx, out, started, peer, reply):
+    out.cancel_goodbye()
+    if (started and out.last_peer < started and callable(getattr(getattr(ctx, "llm", None), "acomplete", None))
+            and all(isinstance(s, str) and len(s) <= 4096 and s.strip() for s in (peer, reply))):
+        out.goodbye_task = asyncio.create_task(_check_goodbye(ctx, out, started, peer, reply))
 
 
 async def _check_goodbye(ctx, out, started, peer, reply):
@@ -478,7 +561,7 @@ async def _webrtc(ctx, audio, out, instructions=""):
     policy = {"role": "system", "content": _policy(instructions)}
     transcript = ""
     seen = set()
-    pending = check = None
+    pending = None
     notes = deque(maxlen=3)
     peer = ""
     started = 0.0
@@ -533,7 +616,7 @@ async def _webrtc(ctx, audio, out, instructions=""):
 
     @channel.on("message")
     def event(raw):
-        nonlocal transcript, peer, started, check
+        nonlocal transcript, peer, started
         if ended.is_set():
             return
         try:
@@ -552,10 +635,7 @@ async def _webrtc(ctx, audio, out, instructions=""):
             item = msg.get("item") if isinstance(msg.get("item"), dict) else {}
             if kind in ("turn.created", "turn.done", "input_transcript.added", "session.input_transcript.delta",
                         "output_transcript.added", "delegation.created", "session.delegation.created"):
-                out.goodbye_after = None
-                if check:
-                    check.cancel()
-                    check = None
+                out.cancel_goodbye()
             if kind == "turn.done":
                 turn = msg.get("turn")
                 if not isinstance(turn, dict):
@@ -568,7 +648,7 @@ async def _webrtc(ctx, audio, out, instructions=""):
                     _note(out, notes, peer)
                 else:
                     if turn.get("role") == "assistant" and peer and text:
-                        check = asyncio.create_task(_check_goodbye(ctx, out, started, peer, text))
+                        _consider_goodbye(ctx, out, started, peer, text)
                     peer = ""
             elif kind in ("input_transcript.added", "session.input_transcript.delta"):
                 delta = item.get("text") if kind == "input_transcript.added" else msg.get("delta")
@@ -619,10 +699,9 @@ async def _webrtc(ctx, audio, out, instructions=""):
     finally:
         try:
             ended.set()
-            for task in (pending, check):
-                if task:
-                    task.cancel()
-                    await asyncio.gather(task, return_exceptions=True)
+            if pending:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
             if channel.readyState == "open":
                 channel.send(json.dumps({"type": "session.close"}))
         finally:

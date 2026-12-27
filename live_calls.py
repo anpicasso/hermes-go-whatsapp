@@ -426,13 +426,20 @@ class Playout:
         self.summary = ""
         self.last_voice = self.last_peer = self.last_sound = 0.0
         self.goodbye_after = None
+        self.goodbye_task = None
         self.threshold = 200
+
+    def cancel_goodbye(self):
+        self.goodbye_after = None
+        if self.goodbye_task:
+            self.goodbye_task.cancel()
 
     def received(self, frame, now):
         # A single click delays closing; two voiced packets cancel it even before STT catches up.
         if has_voice(frame, self.threshold):
             if now - self.last_sound < .120:
                 self.last_peer = now
+                self.cancel_goodbye()
             self.last_sound = now
 
     def sent(self, frame, now):
@@ -446,8 +453,8 @@ class Playout:
             return not any(has_voice(self.data[i:i+FRAME], 60) for i in range(0, len(self.data), FRAME))
 
     def clear(self):
+        self.cancel_goodbye()
         with self.lock:
-            self.goodbye_after = None
             self.generation += 1
             self.data.clear()
 
@@ -489,8 +496,7 @@ async def _bridge(ctx, base, slot, cid, token, engine, instructions="", stop=Non
             async for frame in ws:
                 if not isinstance(frame, bytes) or len(frame) != FRAME:
                     raise GowaError("Invalid GOWA audio frame")
-                if engine == "gpt-live":
-                    out.received(frame, time.monotonic())
+                out.received(frame, time.monotonic())
                 # Keep the newest 960 ms during a slow provider handshake, not stale speech.
                 if audio.full():
                     audio.get_nowait()
@@ -505,7 +511,7 @@ async def _bridge(ctx, base, slot, cid, token, engine, instructions="", stop=Non
                 await ws.send(frame)
                 tick += 0.060
                 now = time.monotonic()
-                if engine == "gpt-live" and out.sent(frame, now):
+                if out.sent(frame, now):
                     return "Call ended after mutual goodbye."
                 if tick <= now:
                     tick = now + 0.060  # No catch-up burst after a stalled socket.

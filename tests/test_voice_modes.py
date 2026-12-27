@@ -1,5 +1,6 @@
 """Exercise the profile voice routes offline; no credentials or provider traffic."""
 import asyncio
+import base64
 import io
 import json
 import shutil
@@ -87,9 +88,13 @@ class VoiceModes(unittest.IsolatedAsyncioTestCase):
                 for mock in (self.media.transcribe, self.media.stream_pcm, self.media.synthesize,
                              self.stt.open_streaming_session, self.llm):
                     mock.reset_mock()
+                self.llm.side_effect = ["Hi", "KEEP"]
                 async with self.talk():
                     self.utterance()
-                    await self.until(lambda: getattr(self.out, "summary", ""))
+                    await self.until(lambda: self.llm.await_count == 2)
+                    self.assertIsNone(self.out.goodbye_after)
+                    self.assertEqual(json.loads(self.llm.await_args.args[0][-1]["content"]),
+                                     {"peer": "Hello", "assistant": "Hi"})
                     self.assertEqual(self.out.summary, "Peer: Hello")
                     self.assertEqual(self.out.frame(), SPEECH)
                     self.assertEqual(self.out.frame(), SILENCE)
@@ -97,8 +102,8 @@ class VoiceModes(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.media.transcribe.call_count, int(not stt))
                     self.assertEqual(self.media.stream_pcm.call_count, int(tts))
                     self.assertEqual(self.media.synthesize.call_count, int(not tts))
-                    self.llm.assert_awaited_once_with([{"role": "system", "content": V._POLICY},
-                                                      {"role": "user", "content": "Hello"}], max_tokens=160, timeout=15)
+                    self.llm.assert_any_await([{"role": "system", "content": V._POLICY},
+                                               {"role": "user", "content": "Hello"}], max_tokens=160, timeout=15)
         self.tts.resolve_streaming_provider.assert_called_with(self.config["tts"])
         self.assertTrue(all(not p.exists() for p in self.paths))
 
@@ -117,10 +122,10 @@ class VoiceModes(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.out.frame(), SPEECH)
             for i in (1, 2):
                 self.utterance()
-                await self.until(lambda: getattr(self.out, "summary", "").count("Hello") == i)
+                await self.until(lambda: self.llm.await_count == 1 + i * 2)
+                self.assertEqual(self.out.summary.count("Hello"), i)
                 self.assertEqual(self.out.frame(), SPEECH)
                 self.assertEqual(self.out.frame(), SILENCE)
-            self.assertEqual(self.llm.await_count, 3)
             self.assertEqual(self.media.transcribe.call_count, 2)
 
     async def test_no_replay_after_partial_stream_and_fallback_before_audio(self):
@@ -213,6 +218,87 @@ class VoiceModes(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(R.GowaError):
                 await V.converse(self.ctx, engine, self.audio, self.out)
         self.live.create_live_session.assert_not_called()
+
+    async def test_socket_goodbye_only_after_a_complete_spoken_exchange(self):
+        self.config["voice"].clear()
+        self.live.create_live_session.return_value = dict(token="test", model="demo", ws_url="wss://test",
+            url="wss://test", session_update={"session": {}})
+        data = base64.b64encode(SPEECH).decode()
+        peer = dict(type="conversation.item.input_audio_transcription.completed", transcript="Chau")
+        start = dict(type="response.created", response={"id": "r"})
+        done = dict(type="response.done", response={"id": "r", "status": "completed"})
+        speech = dict(type="input_audio_buffer.speech_started")
+        for mode in ("grok-live", "elevenlabs-live", "gemini-live"):
+            with self.subTest(mode=mode):
+                self.out = C.Playout()
+                self.llm.reset_mock()
+                self.llm.return_value = "END"
+                if mode == "gemini-live":
+                    ready = {"setupComplete": {}}
+                    def content(**kw):
+                        return {"serverContent": kw}
+                    blob = {"inlineData": {"data": data, "mimeType": "audio/pcm"}}
+                    turn = [content(inputTranscription={"text": "Ch"}), content(inputTranscription={"text": "au"}),
+                            content(modelTurn={"parts": [blob]}), content(outputTranscription={"text": "Nos "}),
+                            content(outputTranscription={"text": "vemos"}), content(generationComplete=True)]
+                    end, cut = content(turnComplete=True), content(interrupted=True)
+                    invalid = [*turn, cut, end, *turn, content(turnComplete=True, interactionStatus="IN_PROGRESS"),
+                               *turn, content(waitingForInput=True), end,
+                               *turn, content(inputTranscription={"text": "Wait"}), end]
+                else:
+                    ready = {"type": "session.updated"}
+                    prefix = "response.audio" if mode == "grok-live" else "response.output_audio"
+                    audio = dict(type=prefix + ".delta", delta=data, response_id="r")
+                    word = dict(type=prefix + "_transcript.delta", delta="Nos ", response_id="r")
+                    turn = [peer, start, audio, word, dict(word, delta="vemos")]
+                    if mode == "grok-live":
+                        turn.append(dict(type=prefix + "_transcript.done", transcript="Nos vemos"))
+                    end, cut = done, speech
+                    invalid = [dict(peer, status="in_progress"), start, audio, word, done,
+                               *turn, dict(done, response={"status": "cancelled"}), *turn, speech, done,
+                               *turn, speech, peer, audio, word, done,
+                               peer, start, audio, dict(word, response_id="old"), done,
+                               peer, start, audio, dict(word, delta="a" * 4097), word, done,
+                               peer, start, word, done, *turn, dict(done, response={"status": "completed",
+                                   "output": [{"type": "function_call"}]})]
+
+                async def events():
+                    for event in [*invalid, cut, *turn]:
+                        yield json.dumps(event)
+                    await asyncio.sleep(0)
+                    self.llm.assert_not_called()
+                    self.assertIsNone(self.out.goodbye_task)
+                    yield json.dumps(end)
+                    await self.until(lambda: self.out.goodbye_after is not None)
+                    now = self.out.goodbye_after
+                    self.assertFalse(self.out.sent(self.out.frame(), now + .1))
+                    self.assertTrue(self.out.sent(SILENCE, now + 2.2))
+                    yield json.dumps(cut)
+                    self.assertIsNone(self.out.goodbye_after)
+
+                ws = MagicMock(send=AsyncMock(), recv=AsyncMock(return_value=json.dumps(ready)))
+                ws.__aiter__.side_effect = events
+                with patch.object(V, "socket") as connect:
+                    connect.return_value.__aenter__.return_value = ws
+                    await V.converse(self.ctx, mode, self.audio, self.out, "Call purpose")
+                self.llm.assert_awaited_once()
+                messages = self.llm.await_args.args[0]
+                self.assertNotIn("Call purpose", str(messages))
+                self.assertEqual(json.loads(messages[-1]["content"]), {"peer": "Chau", "assistant": "Nos vemos"})
+
+    async def test_interruption_invalidates_an_inflight_goodbye(self):
+        async def slow(*args, **kwargs):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return "END"
+        self.llm.side_effect = slow
+        V._consider_goodbye(self.ctx, self.out, 5, "Bye", "Bye")
+        await self.until(lambda: self.llm.await_count)
+        self.out.received(SPEECH, 6)
+        self.out.received(SPEECH, 6.06)
+        await asyncio.wait_for(self.out.goodbye_task, 1)
+        self.assertIsNone(self.out.goodbye_after)
 
     async def test_mutual_goodbye_waits_for_playout_and_cancels_on_speech(self):
         out = self.out

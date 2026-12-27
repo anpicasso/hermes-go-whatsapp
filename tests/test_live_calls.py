@@ -395,7 +395,7 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
                 if gemini else {"type": "response.audio.delta", "delta": data})]
             with patch.object(V, "socket") as connect:
                 connect.return_value.__aenter__.return_value = ws
-                await V._realtime(mode, self.audio, self.out)
+                await V.converse(self.ctx, mode, self.audio, self.out)
             setup, upload = [json.loads(c.args[0]) for c in ws.send.await_args_list]
             if gemini:
                 self.assertEqual(upload["realtimeInput"]["audio"]["data"], data)
@@ -403,6 +403,23 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(setup["session"]["tools"], [])
                 self.assertEqual(upload["audio"], data)
             self.assertEqual(self.out.frame(), SPEECH)
+
+    @patch.dict(sys.modules, {"websockets.exceptions": Obj(ConnectionClosedError=ConnectionError)})
+    async def test_chained_bridge_ends_after_mutual_goodbye(self):
+        self.session.finalize.return_value = dict(success=True, transcript="Bye")
+        self.ctx.llm.acomplete.side_effect = ["Goodbye", "END"]
+        self.ctx.media.stream_pcm.side_effect = lambda text, emit: emit(SPEECH, 16000)
+        ws = MagicMock(send=AsyncMock(), recv=AsyncMock(return_value="ready"))
+        async def frames():
+            for frame in (SPEECH, SPEECH, SILENCE):
+                yield frame
+            await asyncio.Event().wait()
+        ws.__aiter__.side_effect = frames
+        with patch.object(C, "socket") as sock, patch.object(C, "_auth_header", return_value="test"):
+            sock.return_value.__aenter__.return_value = ws
+            result = await asyncio.wait_for(C._bridge(self.ctx, BASE, SLOT, "id", "token", "chained"), 5)
+        self.assertEqual(result, "Call ended after mutual goodbye.")
+        self.assertEqual([call.args[0] for call in ws.send.await_args_list].count(SPEECH), 1)
 
     async def test_local_websocket_handshake_and_pcm_round_trip(self):
         try:
@@ -432,7 +449,7 @@ class VoiceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result, "GOWA audio disconnected.")
         self.assertEqual(received, ["/prefix/call/audio?device_id=bot&call_id=id", SLOT,
                                     "Bearer test", "secret", SILENCE, SPEECH])
-        self.ctx.llm.acomplete.assert_awaited_once()
+        self.assertEqual(self.ctx.llm.acomplete.await_args_list[0].args[0][-1]["content"], "Hi")
 
 
 class Identity:

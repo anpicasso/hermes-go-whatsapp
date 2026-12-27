@@ -403,9 +403,11 @@ and plays it back in the same call. Streaming input and output can be used indep
 `gemini-live` or `elevenlabs-live` requires that engine; native mode sends audio to that vendor.
 GPT Live can request text replies from the Hermes model. The plugin supplies only the call
 purpose and call-local exchanges, without tools or access to the controlling conversation.
-On GPT Live transports with final turn transcripts, Hermes also checks each completed peer/reply
-pair for a mutual goodbye. The bridge waits for the reply audio and two seconds of quiet before
-hanging up. New speech cancels the close. Silence alone or a failed check never ends the call.
+Chained calls (including file and hybrid modes), GPT Live, Grok Live and ElevenLabs Live
+can end after a mutual goodbye. With both sides of a completed exchange available, the
+bridge asks the Hermes text model to classify that pair, then waits for the final audio
+and two seconds of quiet. New speech cancels the close. Silence, missing transcripts or a
+failed check never trigger it. Gemini's transcript handling requires an isolated session.
 Gemini Live is unavailable on Hermes versions that lock grant instructions and tools. GPT and
 ElevenLabs Live require grants without private profile voice instructions. `auto` skips incompatible
 engines before dialing. Cache local speech models first; KittenTTS/NeuTTS require `HF_HUB_OFFLINE=1`.
