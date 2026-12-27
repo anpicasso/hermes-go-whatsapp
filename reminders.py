@@ -1,4 +1,4 @@
-"""One approved time, one pre-rendered clip, one outbound call. No inbound controls."""
+"""One approval, one pre-rendered clip, one outbound call. No inbound controls."""
 from __future__ import annotations
 
 import hashlib
@@ -8,7 +8,11 @@ import os
 import re
 import secrets
 import subprocess
+import sys
+import tempfile
+import threading
 import time
+import unicodedata
 import wave
 from contextlib import ExitStack
 from datetime import datetime
@@ -19,21 +23,28 @@ from . import GowaError, _PHONE, _auth_header, _phone_digits, _rest, _validate_b
 SCHEMA = {
     "name": "gowa_call_reminder",
     "description": (
-        "Schedule one outgoing WhatsApp reminder call to the profile's fixed recipient. "
-        "Only for an explicit user request for a phone call, never for ordinary reminders or inbound text. "
-        "Speak the approved message once and hang up. Manage the returned job with cronjob_manage."
+        "Explicit WhatsApp reminder calls only. prepare(message, recipient?, voice?) returns a preview and draft_id, "
+        "never dials. After user approval, call(draft_id) plays it once and hangs up. Never retry. "
+        "schedule(at, message, confirm=true) uses the fixed number and Hermes TTS."
     ),
     "parameters": {
         "type": "object",
         "properties": {
-            "at": {"type": "string", "description": "Future ISO 8601 timestamp with UTC offset, to the second."},
-            "message": {"type": "string", "minLength": 1, "maxLength": 1000, "description": "Exact text to speak."},
-            "confirm": {"type": "boolean", "description": "True only for a user-approved call, time and message."},
+            "action": {"type": "string", "enum": ["prepare", "call", "schedule"]},
+            "recipient": {"type": "string", "minLength": 1, "maxLength": 96, "description": "Unique saved name, not a number."},
+            "voice": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,47}$", "description": "hermes (default) or configured alias."},
+            "draft_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+            "at": {"type": "string", "description": "Future ISO 8601 time with offset, whole seconds."},
+            "message": {"type": "string", "minLength": 1, "maxLength": 1000},
+            "confirm": {"type": "boolean", "description": "True only after approval of the time and message."},
         },
-        "required": ["at", "message", "confirm"],
         "additionalProperties": False,
     },
 }
+
+# ponytail: serialize interactive calls in one plugin process; use per-slot locks if needed.
+_busy = threading.Lock()
+_DRAFT_TTL = 86400
 
 # Hermes runs a script path without arguments. Only a digest goes into the launcher, never user text or tokens.
 _RUNNER = '''from importlib import import_module
@@ -65,14 +76,48 @@ def _api(base, path, body=None, *, slot=None, headers=None, timeout=10):
     return response["results"]
 
 
-def _route(get, *, live=False):
+def _contact(base, slot, name):
+    if (not isinstance(name, str) or len(name) > 96 or not any(c.isalpha() for c in name)
+            or not all(c.isalpha() or c in " .'-" for c in name)):
+        raise GowaError("Use a saved contact name, not a phone number or address")
+
+    def words(value):
+        folded = unicodedata.normalize("NFD", value.casefold())
+        return "".join(c for c in folded if not unicodedata.combining(c)).split()
+
+    result = _api(base, "/user/my/contacts/detailed", slot=slot)
+    rows, page = result.get("data"), result.get("pagination")
+    if (not isinstance(rows, list) or not isinstance(page, dict) or page.get("offset") != 0
+            or page.get("total") != len(rows) or not all(isinstance(row, dict) for row in rows)):
+        raise GowaError("Cannot verify the complete address book")
+    query = words(name)
+    matches = []
+    for row in rows:
+        saved = row.get("full_name")  # Never trust the peer's push name.
+        if not isinstance(saved, str):
+            continue
+        full = words(saved)
+        if query == full or query == full[:1]:
+            matches.append(row.get("jid"))
+    if len(matches) != 1:
+        raise GowaError("No unique saved contact; ask for the full saved name")
+    jid = matches[0]
+    match = isinstance(jid, str) and re.fullmatch(r"([1-9][0-9]{6,14})@s\.whatsapp\.net", jid)
+    if not match:
+        raise GowaError("Contact has no verifiable individual phone number")
+    return match[1]
+
+
+def _route(get, *, live=False, recipient=None):
     kind = "live" if live else "reminder"
     slot = get(f"{kind}_device_id", "")
     phone = get(f"{kind}_phone", "")
-    if not isinstance(slot, str) or not slot or not isinstance(phone, str) or not _PHONE.fullmatch(phone):
-        raise GowaError(f"Configure {kind}_device_id and {kind}_phone to enable {kind} calls")
-    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", slot):
-        raise GowaError("Invalid calling device slot")
+    if recipient is not None and get("call_contacts", False) is not True:
+        raise GowaError("Saved contact calling is disabled")
+    if not isinstance(slot, str) or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", slot):
+        raise GowaError(f"Configure a valid {kind}_device_id")
+    if (phone != "" or recipient is None) and (not isinstance(phone, str) or not _PHONE.fullmatch(phone)):
+        raise GowaError(f"A valid fixed {kind}_phone is required for this route")
     base = _validate_base(get("base_url", "http://127.0.0.1:3000"))
     if not _auth_header():
         raise GowaError("Calls require authenticated GOWA REST")
@@ -84,8 +129,15 @@ def _route(get, *, live=False):
     device = _api(base, "/devices/" + slot)
     senders = {_phone_digits(device.get(k)) for k in ("phone_number", "jid")} - {None}
     target = phone.removeprefix("+")
-    if device.get("id") != slot or device.get("state") != "logged_in" or len(senders) != 1 or target in senders:
+    if device.get("id") != slot or device.get("state") != "logged_in" or len(senders) != 1:
         raise GowaError("Use a paired dedicated calling slot distinct from the recipient")
+    if recipient is not None:
+        resolved = _contact(base, slot, recipient)
+        if target and resolved != target:
+            raise GowaError("Contact differs from the fixed phone")
+        target = resolved
+    if target in senders:
+        raise GowaError("The calling account cannot be the recipient")
     return base, slot, target, senders.pop()
 
 
@@ -96,7 +148,11 @@ def _clip(media, message):
         raise GowaError("Hermes TTS failed; check the profile's speech provider") from None
     if len(paths) != 1:
         raise GowaError("Reminder must fit in one TTS clip")
-    with Path(paths[0]).open("rb") as source:
+    return _wav(Path(paths[0]))
+
+
+def _wav(path):
+    with path.open("rb") as source:
         audio = source.read(_MAX_BYTES + 1)
     if not 12 <= len(audio) <= _MAX_BYTES:
         raise GowaError("Empty or oversized TTS clip (8 MiB maximum)")
@@ -117,16 +173,157 @@ def _clip(media, message):
     return buf.getvalue()
 
 
-def _digest(route, due, audio):
-    return hashlib.sha256(json.dumps([route, due]).encode() + audio).hexdigest()
+def _digest(binding, details=None, audio=b""):
+    return hashlib.sha256(json.dumps([binding, details]).encode() + audio).hexdigest()
+
+
+def _message(message):
+    if not isinstance(message, str) or not message.strip() or len(message) > 1000 or not message.isprintable():
+        raise GowaError("Expected 1-1000 characters of plain speech")
+    return message
+
+
+def _scope(ctx):
+    try:
+        from gateway.session_context import bound_session_env, bound_session_key
+    except ImportError:
+        raise GowaError("This Hermes version cannot verify the reminder operator") from None
+    platform = bound_session_env("HERMES_SESSION_PLATFORM")
+    actor = bound_session_env("HERMES_SESSION_ACTOR_ID")
+    key, sid = bound_session_key(), bound_session_env("HERMES_SESSION_ID")
+    operator = f"{platform}:{actor}"
+    if (not platform or not actor or not key or not sid or platform in {"cron", "webhook"}
+            or ctx.get_config("reminder_operator", "") != operator
+            or ctx.current_cron_execution() is not None or ctx.webhook_delivery_platforms() is not None
+            or ctx.turn_origin() is not None or ctx.in_delegated_child() or ctx.fork_origin() or ctx.tool_interrupted()):
+        raise GowaError("Drafts require the configured operator in a direct interactive turn")
+    return str(Path(ctx.state.profile_home).resolve()), operator, key, sid
+
+
+def _render(ctx, message, voice, folder):
+    if voice == "hermes":
+        return _clip(ctx.media, message)
+    alias = ctx.get_config("reminder_voice", "")
+    if not isinstance(alias, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", alias) or voice != alias:
+        raise GowaError("Use Hermes TTS or the configured reminder voice")
+    home = Path(ctx.state.profile_home).resolve()
+    script = home / "data" / alias / "speak.py"
+    if script.resolve() != script or not script.is_file():
+        raise GowaError("Trusted voice adapter unavailable")
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        output = Path(tmp) / "preview.wav"
+        try:
+            subprocess.run([sys.executable, "-IB", str(script), "--output", str(output)],
+                           input=message.encode(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           env={"HERMES_HOME": str(home), "HOME": str(Path.home()), "PATH": os.defpath, "TMPDIR": tmp},
+                           check=True, timeout=110)
+            if output.is_symlink() or not output.is_file():
+                raise GowaError("Expected one regular voice clip")
+            return _wav(output)
+        except (OSError, subprocess.SubprocessError):
+            raise GowaError("Configured voice failed; no fallback used") from None
+
+
+def _prepare(ctx, folder, scope, message, recipient, voice):
+    route = _route(ctx.get_config, recipient=recipient)
+    audio = _render(ctx, message, voice, folder)
+    now = int(time.time())
+    # ponytail: expire on access and prune on prepare, no background job.
+    for old in folder.iterdir():
+        if re.fullmatch(r"[a-f0-9]{32}\.(json|wav)", old.name) and old.lstat().st_mtime < now - _DRAFT_TTL:
+            old.unlink(missing_ok=True)
+    meta = dict(recipient=recipient, voice=voice, expires=now + _DRAFT_TTL, nonce=secrets.token_hex(12),
+                last4=route[2][-4:], route=_digest(route))
+    draft_id = _digest(scope, meta, audio)[:32]
+    clip = folder / f"{draft_id}.wav"
+    with ExitStack() as rollback:
+        for path, payload in ((clip, audio), (clip.with_suffix(".json"), json.dumps(meta).encode())):
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            rollback.callback(path.unlink, missing_ok=True)
+            with os.fdopen(fd, "wb") as out:
+                out.write(payload)
+        rollback.pop_all()
+    return dict(status="prepared", draft_id=draft_id, audio_path=str(clip), recipient=recipient,
+                last4=meta["last4"], voice=voice, expires_at=meta["expires"])
+
+
+def _call_draft(ctx, folder, scope, draft_id):
+    try:
+        from approval.context import get_current_session_key
+        from approval.prompt import request_elicitation_consent
+    except ImportError:
+        raise GowaError("Interactive approval unavailable; no call placed") from None
+    if get_current_session_key() != scope[2]:
+        raise GowaError("Approval session mismatch; no call placed")
+    clip = folder / f"{draft_id}.wav"
+    ticket = clip.with_suffix(".json")
+    try:
+        if any(path.is_symlink() or not path.is_file() for path in (ticket, clip)):
+            raise GowaError("Draft unavailable or consumed; do not redial")
+        with ticket.open("rb") as info, clip.open("rb") as wav:
+            meta = json.loads(info.read(4097))
+            audio = wav.read(_MAX_BYTES + 1)
+    except (OSError, ValueError):
+        raise GowaError("Invalid or consumed draft; do not redial") from None
+    if (not isinstance(meta, dict) or not 0 < len(audio) <= _MAX_BYTES
+            or _digest(scope, meta, audio)[:32] != draft_id or time.time() >= meta["expires"]):
+        raise GowaError("Wrong session, changed or expired draft; no call placed")
+    expires = time.monotonic() + 60
+    decision = request_elicitation_consent(
+        f"Call {meta['recipient'] or 'fixed contact'} …{meta['last4']} once, play preview {draft_id[:8]} "
+        f"({meta['voice']}) and hang up. Confirm peer consent.", "WhatsApp reminder call",
+        timeout_seconds=60, surface="gowa-reminder", title="Approve one WhatsApp call?")
+    if decision != "accept" or get_current_session_key() != scope[2]:
+        raise GowaError("Not approved; no call placed")
+    if time.monotonic() >= expires:
+        raise GowaError("Approval expired; no call placed")
+    route = _route(ctx.get_config, recipient=meta["recipient"])
+    if _digest(route) != meta["route"]:
+        raise GowaError("Calling route changed; prepare a new preview")
+
+    def claim():
+        # Check after the last network read. Busy slots keep their preview, not their approval.
+        if _scope(ctx) != scope or time.time() >= meta["expires"] or time.monotonic() >= expires:
+            raise GowaError("Approval expired; no call placed")
+        try:
+            ticket.unlink()  # Exclusive across processes, even if the dial response is lost.
+            clip.unlink()
+        except OSError:
+            raise GowaError("Draft unavailable or already consumed; do not redial") from None
+
+    _call(route, audio, int(time.time()), claim=claim)
+    return {"status": "playback_finished", "draft_id": draft_id}
+
+
+def dispatch(ctx, args):
+    action = args.get("action", "schedule")  # Preserve the 0.8.1 fixed-route schedule contract.
+    if action == "schedule":
+        return schedule(ctx, {k: v for k, v in args.items() if k != "action"})
+    scope = _scope(ctx)
+    folder = Path(ctx.state.data_dir) / "drafts"
+    if folder.resolve() != folder or Path(scope[0]) not in folder.parents:
+        raise GowaError("Refusing a redirected draft directory")
+    if action == "prepare" and set(args) <= {"action", "message", "recipient", "voice"}:
+        message = _message(args.get("message"))
+        if "recipient" in args and not isinstance(args["recipient"], str):
+            raise GowaError("Expected a saved contact name")
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return _prepare(ctx, folder, scope, message, args.get("recipient"), args.get("voice", "hermes"))
+    if (action != "call" or set(args) != {"action", "draft_id"} or not isinstance(args["draft_id"], str)
+            or not re.fullmatch(r"[a-f0-9]{32}", args["draft_id"])):
+        raise GowaError("Use prepare(message, recipient?, voice?) or call(draft_id) only")
+    if not _busy.acquire(blocking=False):
+        raise GowaError("A call or approval is already in progress")
+    try:
+        return _call_draft(ctx, folder, scope, args["draft_id"])
+    finally:
+        _busy.release()
 
 
 def schedule(ctx, args):
     if set(args) != {"at", "message", "confirm"} or args.get("confirm") is not True:
         raise GowaError("Provide only at, message and confirm=true after explicit approval")
-    message = args["message"]
-    if not isinstance(message, str) or not message.strip() or len(message) > 1000 or not message.isprintable():
-        raise GowaError("Expected 1-1000 characters of plain speech")
+    message = _message(args["message"])
     try:
         at = datetime.fromisoformat(args["at"])
         if at.tzinfo is None or at.microsecond or at.timestamp() <= time.time():
@@ -202,12 +399,14 @@ def _play(base, slot, call_id, token, audio):
     })
 
 
-def _call(route, audio, due):
+def _call(route, audio, due, *, claim=None):
     base, slot, target, _ = route
     if _api(base, "/call/status", slot=slot).get("state") not in {"idle", "ended"}:
         raise GowaError("Device busy or unknown; no call placed")
     if not 0 <= time.time() - due <= _LATE_SECONDS:
         raise GowaError("Outside reminder window; no call placed")
+    if claim is not None:
+        claim()
     # Never retry /start or infer ownership from /status after a lost response.
     started = _api(base, "/call/start", {"target": target, "media_control": True}, slot=slot, timeout=25)
     call_id = started.get("call_id")

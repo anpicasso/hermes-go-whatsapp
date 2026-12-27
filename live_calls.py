@@ -10,12 +10,10 @@ import time
 from urllib.parse import urlencode, urlsplit
 
 from . import GowaError, _auth_header, _phone_digits
-from .reminders import _api, _route
+from .reminders import _api, _busy, _route
 
 FRAME = 1920  # 60 ms, 16 kHz mono s16le
 _LIMIT = 300
-# ponytail: one fixed route per plugin; use per-slot locks if routes become plural.
-_busy = threading.Lock()
 
 
 def _identity(status, target, direction):
@@ -39,9 +37,10 @@ def _pending(route, action):
 
 def command(ctx, raw_args="", *, source=None, platform=""):
     """Sync slash command only: Hermes binds ask_choice to the requesting user here."""
-    action = raw_args.strip()
+    action, _, recipient = raw_args.strip().partition(" ")
+    recipient = recipient.strip() or None
     if action not in {"start", "answer"}:
-        return "Usage: /gowa-call start|answer"
+        return "Usage: /gowa-call start|answer [contact]"
     user = getattr(source, "user_id", None)
     operator = f"{platform}:{user}"
     if (not user or not platform or platform in {"cron", "webhook"}
@@ -53,7 +52,7 @@ def command(ctx, raw_args="", *, source=None, platform=""):
     try:
         from .live_voice import resolve
 
-        route = _route(ctx.get_config, live=True)
+        route = _route(ctx.get_config, live=True, recipient=recipient)
         engine = resolve(ctx)
         pending = _pending(route, action)
         _, slot, target, sender = route
@@ -61,14 +60,14 @@ def command(ctx, raw_args="", *, source=None, platform=""):
         expires = time.monotonic() + 30
         choice = ctx.ask_choice(
             f"{action.title()} one WhatsApp voice call ({tag}) on {slot} …{sender[-4:]} "
-            f"with …{target[-4:]}? {engine}: audio or speech text goes to the profile's providers "
+            f"with {recipient or 'fixed contact'} …{target[-4:]}? {engine}: audio or speech text goes to the profile's providers "
             "(possibly external and billed). Confirm peer consent. Max 5 minutes.",
             ["Cancel", "Approve once"],
         )
         if choice != "Approve once" or time.monotonic() >= expires:
             return "No live call approved."
         if (ctx.get_config("live_operator", "") != operator or resolve(ctx) != engine
-                or _route(ctx.get_config, live=True) != route or _pending(route, action) != pending
+                or _route(ctx.get_config, live=True, recipient=recipient) != route or _pending(route, action) != pending
                 or time.monotonic() >= expires or ctx.tool_interrupted()):
             return "Approval expired or call changed; no action taken."
         return _call(ctx, route, pending, engine)

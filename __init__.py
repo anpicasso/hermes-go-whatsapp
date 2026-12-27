@@ -360,15 +360,15 @@ def register(ctx: Any) -> None:
     )
     ctx.register_command(
         "gowa-call", partial(live_calls.command, ctx),
-        description="Approve one live WhatsApp conversation on the configured route.",
-        args_hint="start|answer",
+        description="Approve one live WhatsApp conversation with a saved or fixed contact.",
+        args_hint="start|answer [contact]",
     )
     for name, schema, handler, description, emoji in (
         ("gowa_devices", DEVICES_SCHEMA, _devices, "List or inspect GOWA WhatsApp device slots", "📱"),
         ("gowa_device_login", LOGIN_SCHEMA, _device_login, "Provision and pair a GOWA WhatsApp device", "🔗"),
         ("gowa_device_remove", REMOVE_SCHEMA, _device_remove, "Irreversibly remove a GOWA WhatsApp device", "🗑️"),
-        ("gowa_call_reminder", reminders.SCHEMA, lambda args: reminders.schedule(ctx, args),
-         "Schedule one outbound WhatsApp voice reminder", "☎️"),
+        ("gowa_call_reminder", reminders.SCHEMA, lambda args: reminders.dispatch(ctx, args),
+         "Prepare, call or schedule a WhatsApp voice reminder", "☎️"),
     ):
         ctx.register_tool(name=name, toolset="gowa", schema=schema, handler=_safe(handler), description=description, emoji=emoji)
     ctx.register_tool(name="gowa_watch", toolset="gowa", schema=session_watch.WATCH_SCHEMA,

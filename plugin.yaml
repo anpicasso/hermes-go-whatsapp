@@ -34,6 +34,18 @@ config_schema:
     type: string
     default: ""
     description: Fixed consenting recipient, international phone number. Must differ from the calling account.
+  reminder_operator:
+    type: string
+    default: ""
+    description: Exact platform:user_id allowed to prepare and approve drafts. Empty disables drafts.
+  reminder_voice:
+    type: string
+    default: ""
+    description: Optional trusted profile adapter name for drafts. Omit voice to use Hermes TTS.
+  call_contacts:
+    type: boolean
+    default: false
+    description: Allow unique saved contact names for drafts and live calls. A fixed number still restricts the peer.
   live_operator:
     type: string
     default: ""

@@ -14,8 +14,8 @@ A Hermes Agent `go-whatsapp` plugin that connects an existing [GOWA](https://git
   - `gowa_devices` — list or inspect device slots.
   - `gowa_device_login` — create a slot if needed, then start QR or phone-code pairing.
   - `gowa_device_remove` — purge a device and request unlinking after explicit confirmation.
-  - `gowa_call_reminder` — schedule one outbound call with a fixed spoken message (disabled by default).
-- `/gowa-call start|answer` — an operator-only command for live voice, with a separate approval per call.
+  - `gowa_call_reminder` — preview and call once, or schedule a fixed spoken message (disabled by default).
+- `/gowa-call start|answer [contact]` — an operator-only command for live voice, with a separate approval per call.
 - An agent-callable `gowa_watch` tool (with optional `/gowa-watch` slash command) that routes one exact GOWA webhook slot/chat into the conversation that armed it. It consumes a dedicated signed route, supports an explicit WAIT/REPORT follow-up, and never configures or replaces webhooks.
 
 The plugin does **not** supervise the daemon from Hermes' runtime. Hermes loads plugins in CLI, gateway, cron, and worker processes; tying a long-lived server to any one of them creates duplicate-process and orphan-cleanup problems. The one-shot setup command installs it, while the operating system's native user supervisor owns its lifetime.
@@ -284,7 +284,7 @@ Hermes session
        ├─ gowa_devices
        ├─ gowa_device_login
        ├─ gowa_device_remove
-       └─ gowa_call_reminder ─► Hermes TTS + one-shot cron ─► GOWA /call/*
+       └─ gowa_call_reminder ─► preview + approval or one-shot cron ─► GOWA /call/*
 
 native user supervisor ──► owns and restarts a locally installed GOWA process
                           (systemd, launchd, or Task Scheduler; external GOWA remains externally managed)
@@ -323,22 +323,41 @@ Requires an exact `device_id` and `confirm: true`. Removal purges the locally st
 **Use a dedicated GOWA instance and calling account, not a personal line.** [GOWA voice calls](https://github.com/aldinokemal/go-whatsapp-web-multidevice/blob/v10.9.0/docs/voice-calls.md) are experimental. Enabling VoIP affects the whole server, including inbound signaling. The plugin never enables VoIP. The reminder worker never answers, rejects, records or transcribes calls.
 
 1. On the dedicated server, configure authenticated GOWA v10.9.0 with `WHATSAPP_VOIP_ENABLED=true`, direct UDP (no device proxy), and FFmpeg. Check `voice_calls` and `call_media` in `/app/info`.
-2. Enable this plugin under the profile's `plugins/go-whatsapp` directory. Use a running Hermes gateway with in-process plugin TTS, local `ffmpeg` on PATH, and `cronjob_manage` allowed in the session. Set `reminder_device_id` to the logged-in slot and `reminder_phone` to a **different**, consenting recipient, e.g. `"+15555550102"`. The tool cannot choose either number.
-3. Ask for a call, a time with timezone and the exact message. Example tool arguments:
+2. Set `reminder_device_id` to the paired sender. Use an in-process Hermes gateway with local `ffmpeg` and Hermes TTS. Never pass a phone number, file path, provider or device ID to the tool.
+
+**Preview now, call later.** Set `reminder_operator` to the exact `platform:user_id` of the trusted operator. Set `reminder_phone` to a fixed consenting peer, or opt into saved names with `call_contacts: true`. Only one saved full name or unique first name can match (ignoring case and accents). A configured phone always restricts the result, even with names enabled. Omit `recipient` only for that fixed route.
 
 ```json
-{"at":"2030-04-08T09:00:00-05:00","message":"Your appointment starts in ten minutes.","confirm":true}
+{"action":"prepare","recipient":"Alex Lee","message":"Your appointment starts in ten minutes."}
+```
+
+`prepare` returns a local `audio_path`, masked destination suffix and `draft_id`. Let the operator review the preview. It never dials or creates a job. Use the returned ID, in the same session, only when asked to call:
+
+```json
+{"action":"call","draft_id":"0123456789abcdef0123456789abcdef"}
+```
+
+Hermes prompts for one approval (60 seconds). The plugin rechecks the account and peer and consumes the draft before dialing. No regeneration, replay or automatic retry. Drafts expire after 24 hours and are pruned at the next preparation. This requires Hermes' in-process `gateway.session_context` and `approval.prompt` APIs; without verifiable identity or consent the call fails closed.
+
+Only `prepare` accepts `voice`. Omit it for Hermes TTS. To opt into **trusted local code**, set `reminder_voice` to a single adapter alias. Its `$HERMES_HOME/data/<alias>/speak.py` receives UTF-8 text on stdin and `--output <new.wav>`; it runs as the operator, not in a sandbox. The plugin never downloads adapters or falls back to a different voice.
+
+**Schedule instead.** Install under this profile's `plugins/go-whatsapp` directory, allow `cronjob_manage`, and set `reminder_phone` to a different, consenting peer (quoted international phone number). The schedule path requires the fixed number, never a name. Omitting `action` still schedules as in 0.8.1:
+
+```json
+{"action":"schedule","at":"2030-04-08T09:00:00-05:00","message":"Your appointment starts in ten minutes.","confirm":true}
 ```
 
 Hermes renders one clip up front (1–1000 printable characters, up to 120 seconds). A one-shot, script-only Hermes cron job checks the account, recipient, clip and call state again. It dials once, queues playback for when the peer answers, then hangs up only its own call. No LLM runs at call time. A busy device, changed route or delay over two minutes skips the call. No automatic redial. Playback completion does not prove the recipient heard it.
 
 Use `cronjob_manage` with `action: remove` and the returned `job_id` to cancel **before** execution. To reschedule, cancel and create a new reminder at a different instant; one slot per second per profile. The script and private WAV live under `$HERMES_HOME/scripts/gowa-reminders/`. The worker consumes the WAV before dialing; expired files (including canceled clips) are pruned on the next scheduling request. Normal Hermes TTS cache and transcript retention still apply.
 
-### `/gowa-call start` and `/gowa-call answer` (experimental, off by default)
+### `/gowa-call start [contact]` and `/gowa-call answer [contact]` (experimental, off by default)
 
 Use a dedicated authenticated GOWA v10.9.0 VoIP instance with WebSocket upgrades on
 `/call/audio`. Set `live_operator` to the exact gateway `platform:user_id`,
 `live_device_id` to its paired slot and `live_phone` to **one consenting peer**.
+Alternatively enable `call_contacts` and supply a saved name, e.g. `/gowa-call start Alex Lee`.
+The same matching and fixed-number restrictions apply. This is not an agent tool.
 These are routing restrictions, not approval. Run a command in a trusted chat:
 
 - `start` checks for an idle device. `answer` checks for that peer's ringing voice call.
@@ -384,6 +403,9 @@ plugins:
         timeout_seconds: 15
         reminder_device_id: ""             # dedicated sender slot; empty disables reminder calls
         reminder_phone: ""                 # fixed consenting recipient; quote the international number
+        reminder_operator: ""              # exact platform:user_id for interactive drafts
+        reminder_voice: ""                 # optional trusted adapter alias, not a path
+        call_contacts: false               # allow saved names for drafts and live calls only
         live_operator: ""                  # exact platform:user_id, e.g. discord:123456789
         live_device_id: ""                 # dedicated live-call slot
         live_phone: ""                     # fixed consenting peer; quote the international number

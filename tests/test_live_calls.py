@@ -37,6 +37,16 @@ class CallTests(unittest.TestCase):
     def paths(self):
         return [c.args[1] for c in self.api.call_args_list]
 
+    def test_contact_is_bound_to_the_command_before_and_after_approval(self):
+        self.assertIs(C._busy, R._busy)
+        for action, state in (("start", END), ("answer", RING)):
+            self.route.reset_mock()
+            self.invoke(state, state, {}, action=action + " Alex Lee")
+            self.assertEqual(self.route.call_count, 2)
+            self.route.assert_called_with(self.ctx.get_config, live=True, recipient="Alex Lee")
+            self.assertIn("Alex Lee", self.ctx.ask_choice.call_args.args[0])
+            self.assertEqual(self.paths()[-1], "/call/" + action)
+
     def test_disabled_wrong_operator_cron_and_busy(self):
         self.invoke(user="77")
         self.ctx.current_cron_execution.return_value = "job"
