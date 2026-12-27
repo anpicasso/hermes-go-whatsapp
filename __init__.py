@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import tempfile
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
@@ -345,7 +346,7 @@ REMOVE_SCHEMA = {
 def register(ctx: Any) -> None:
     global _CTX
     _CTX = ctx
-    from . import reminders, session_watch
+    from . import live_calls, reminders, session_watch
 
     session_watch.configure(ctx)
     if callable(getattr(ctx, "on_unload", None)):
@@ -356,6 +357,11 @@ def register(ctx: Any) -> None:
         session_watch.command,
         description="Arm, inspect, or stop one same-session GOWA webhook watch (WAIT/REPORT).",
         args_hint="start|status|stop",
+    )
+    ctx.register_command(
+        "gowa-call", partial(live_calls.command, ctx),
+        description="Approve one live WhatsApp conversation on the configured route.",
+        args_hint="start|answer",
     )
     for name, schema, handler, description, emoji in (
         ("gowa_devices", DEVICES_SCHEMA, _devices, "List or inspect GOWA WhatsApp device slots", "📱"),

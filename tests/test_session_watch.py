@@ -476,7 +476,7 @@ class SessionWatchTests(unittest.IsolatedAsyncioTestCase):
         PLUGIN.register(context)
         self.assertEqual(context.tools, ["gowa_devices", "gowa_device_login", "gowa_device_remove", "gowa_call_reminder", "gowa_watch"])
         self.assertEqual(context.cli_commands, ["gowa"])
-        self.assertEqual(context.slash_commands, ["gowa-watch"])
+        self.assertEqual(context.slash_commands, ["gowa-watch", "gowa-call"])
         self.assertEqual([(name, cb) for name, cb in context.hooks], [("pre_gateway_dispatch", WATCH.pre_gateway_dispatch)])
         self.assertEqual(len(context.unload), 1)
         self.assertIs(context.unload[0], WATCH.shutdown)

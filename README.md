@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/anpicasso/hermes-go-whatsapp/actions/workflows/ci.yml/badge.svg)](https://github.com/anpicasso/hermes-go-whatsapp/actions/workflows/ci.yml)
 
-A Hermes Agent `go-whatsapp` plugin that connects an existing [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice) server or installs a pinned local one, registers its native MCP endpoint, and adds device management, opt-in voice reminders and a same-session watch.
+A Hermes Agent `go-whatsapp` plugin that connects an existing [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice) server or installs a pinned local one, registers its native MCP endpoint, and adds device management, opt-in voice reminders, live calls and a same-session watch.
 
 ## What it provides
 
@@ -15,6 +15,7 @@ A Hermes Agent `go-whatsapp` plugin that connects an existing [GOWA](https://git
   - `gowa_device_login` — create a slot if needed, then start QR or phone-code pairing.
   - `gowa_device_remove` — purge a device and request unlinking after explicit confirmation.
   - `gowa_call_reminder` — schedule one outbound call with a fixed spoken message (disabled by default).
+- `/gowa-call start|answer` — an operator-only command for live voice, with a separate approval per call.
 - An agent-callable `gowa_watch` tool (with optional `/gowa-watch` slash command) that routes one exact GOWA webhook slot/chat into the conversation that armed it. It consumes a dedicated signed route, supports an explicit WAIT/REPORT follow-up, and never configures or replaces webhooks.
 
 The plugin does **not** supervise the daemon from Hermes' runtime. Hermes loads plugins in CLI, gateway, cron, and worker processes; tying a long-lived server to any one of them creates duplicate-process and orphan-cleanup problems. The one-shot setup command installs it, while the operating system's native user supervisor owns its lifetime.
@@ -319,7 +320,7 @@ Requires an exact `device_id` and `confirm: true`. Removal purges the locally st
 
 ### `gowa_call_reminder` (outbound only, opt-in)
 
-**Use a dedicated GOWA instance and calling account, not a personal line.** [GOWA voice calls](https://github.com/aldinokemal/go-whatsapp-web-multidevice/blob/v10.9.0/docs/voice-calls.md) are experimental. Enabling VoIP affects the whole server, including inbound signaling. The plugin never enables VoIP, answers, rejects, records or transcribes calls.
+**Use a dedicated GOWA instance and calling account, not a personal line.** [GOWA voice calls](https://github.com/aldinokemal/go-whatsapp-web-multidevice/blob/v10.9.0/docs/voice-calls.md) are experimental. Enabling VoIP affects the whole server, including inbound signaling. The plugin never enables VoIP. The reminder worker never answers, rejects, records or transcribes calls.
 
 1. On the dedicated server, configure authenticated GOWA v10.9.0 with `WHATSAPP_VOIP_ENABLED=true`, direct UDP (no device proxy), and FFmpeg. Check `voice_calls` and `call_media` in `/app/info`.
 2. Enable this plugin under the profile's `plugins/go-whatsapp` directory. Use a running Hermes gateway with in-process plugin TTS, local `ffmpeg` on PATH, and `cronjob_manage` allowed in the session. Set `reminder_device_id` to the logged-in slot and `reminder_phone` to a **different**, consenting recipient, e.g. `"+15555550102"`. The tool cannot choose either number.
@@ -332,6 +333,32 @@ Requires an exact `device_id` and `confirm: true`. Removal purges the locally st
 Hermes renders one clip up front (1–1000 printable characters, up to 120 seconds). A one-shot, script-only Hermes cron job checks the account, recipient, clip and call state again. It dials once, queues playback for when the peer answers, then hangs up only its own call. No LLM runs at call time. A busy device, changed route or delay over two minutes skips the call. No automatic redial. Playback completion does not prove the recipient heard it.
 
 Use `cronjob_manage` with `action: remove` and the returned `job_id` to cancel **before** execution. To reschedule, cancel and create a new reminder at a different instant; one slot per second per profile. The script and private WAV live under `$HERMES_HOME/scripts/gowa-reminders/`. The worker consumes the WAV before dialing; expired files (including canceled clips) are pruned on the next scheduling request. Normal Hermes TTS cache and transcript retention still apply.
+
+### `/gowa-call start` and `/gowa-call answer` (experimental, off by default)
+
+Use a dedicated authenticated GOWA v10.9.0 VoIP instance with WebSocket upgrades on
+`/call/audio`. Set `live_operator` to the exact gateway `platform:user_id`,
+`live_device_id` to its paired slot and `live_phone` to **one consenting peer**.
+These are routing restrictions, not approval. Run a command in a trusted chat:
+
+- `start` checks for an idle device. `answer` checks for that peer's ringing voice call.
+- Review the masked route and resolved engine. Choose **Approve once** within 30 seconds.
+  If the call, device, or engine changes, start over. Ignoring the prompt never declines a call.
+- The peer speaks first. Hang up to end; the bridge stops after at most five minutes.
+  There is no automatic answer, redial, recording, tool use or background call listener.
+
+Live calls use the **Hermes profile**, not a second voice configuration:
+
+- `voice.voice_chat_mode: chained` uses conversational streaming STT, one isolated
+  `ctx.llm.acomplete` per utterance, and streaming `ctx.media.stream_pcm`. Speech can
+  interrupt playback (`voice.barge_in`); speech thresholds come from `voice`.
+- `auto` uses Hermes' available native engines in order, skipping missing transports,
+  then `chained`. A pinned `gpt-live`, `grok-live`, `gemini-live` or `elevenlabs-live`
+  fails closed. No provider switch after approval. Native calls send audio to that vendor.
+- Requires in-process Hermes with `ctx.ask_choice` and live speech APIs (tested on
+  1.1.1), Python 3.11+, `websockets` 15+, plus `aiortc` for GPT-Live only. Streaming
+  STT and live grants use internal `speech.*` APIs; recheck on Hermes upgrades.
+  These dependencies are not needed for reminders. See [privacy notes](docs/SECURITY.md).
 
 ## Intentionally not exposed
 
@@ -357,6 +384,9 @@ plugins:
         timeout_seconds: 15
         reminder_device_id: ""             # dedicated sender slot; empty disables reminder calls
         reminder_phone: ""                 # fixed consenting recipient; quote the international number
+        live_operator: ""                  # exact platform:user_id, e.g. discord:123456789
+        live_device_id: ""                 # dedicated live-call slot
+        live_phone: ""                     # fixed consenting peer; quote the international number
         watch_enabled: false               # opt-in; see the same-session watch section
         watch_route: gowa-session-watch    # exact route name; no other route is consumed
       allow_gateway_injection: false       # separate permission required to schedule into a session

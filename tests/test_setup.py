@@ -162,7 +162,7 @@ class PluginTests(unittest.TestCase):
             ["gowa_devices", "gowa_device_login", "gowa_device_remove", "gowa_call_reminder", "gowa_watch"],
         )
         self.assertEqual(context.commands, ["gowa"])
-        self.assertEqual(context.slash_commands, ["gowa-watch"])
+        self.assertEqual(context.slash_commands, ["gowa-watch", "gowa-call"])
         self.assertEqual(context.hooks, ["pre_gateway_dispatch"])
 
     def test_code_login_validates_before_creating_and_refuses_duplicate_number(self) -> None:

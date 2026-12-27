@@ -65,24 +65,27 @@ def _api(base, path, body=None, *, slot=None, headers=None, timeout=10):
     return response["results"]
 
 
-def _route(get):
-    slot = get("reminder_device_id", "")
-    phone = get("reminder_phone", "")
+def _route(get, *, live=False):
+    kind = "live" if live else "reminder"
+    slot = get(f"{kind}_device_id", "")
+    phone = get(f"{kind}_phone", "")
     if not isinstance(slot, str) or not slot or not isinstance(phone, str) or not _PHONE.fullmatch(phone):
-        raise GowaError("Configure reminder_device_id and reminder_phone to enable outbound reminders")
+        raise GowaError(f"Configure {kind}_device_id and {kind}_phone to enable {kind} calls")
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}", slot):
-        raise GowaError("Invalid reminder device slot")
+        raise GowaError("Invalid calling device slot")
     base = _validate_base(get("base_url", "http://127.0.0.1:3000"))
     if not _auth_header():
-        raise GowaError("Reminder calls require authenticated GOWA REST")
+        raise GowaError("Calls require authenticated GOWA REST")
     info = _api(base, "/app/info")
-    if info.get("voice_calls") is not True or info.get("call_media") is not True:
+    if info.get("voice_calls") is not True:
+        raise GowaError("GOWA voice_calls unavailable; VoIP was not changed")
+    if not live and info.get("call_media") is not True:
         raise GowaError("GOWA voice_calls and call_media must be available; VoIP was not changed")
     device = _api(base, "/devices/" + slot)
     senders = {_phone_digits(device.get(k)) for k in ("phone_number", "jid")} - {None}
     target = phone.removeprefix("+")
     if device.get("id") != slot or device.get("state") != "logged_in" or len(senders) != 1 or target in senders:
-        raise GowaError("Use a paired dedicated reminder slot distinct from the recipient")
+        raise GowaError("Use a paired dedicated calling slot distinct from the recipient")
     return base, slot, target, senders.pop()
 
 
