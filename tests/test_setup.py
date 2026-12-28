@@ -163,7 +163,7 @@ class PluginTests(unittest.TestCase):
         )
         self.assertEqual(context.commands, ["gowa"])
         self.assertEqual(context.slash_commands, ["gowa-watch"])
-        self.assertEqual(context.hooks, ["pre_gateway_dispatch"])
+        self.assertEqual(context.hooks, ["pre_gateway_dispatch", "post_gateway_admission"])
 
     def test_code_login_validates_before_creating_and_refuses_duplicate_number(self) -> None:
         calls: list[tuple[str, str, object]] = []
@@ -513,10 +513,10 @@ class InstallerTests(unittest.TestCase):
 
     def test_release_assets_cover_supported_native_hosts(self) -> None:
         expected = {
-            ("Linux", "amd64"): ("whatsapp_10.9.0_linux_amd64.zip", "linux-amd64"),
-            ("Darwin", "x86_64"): ("whatsapp_10.9.0_darwin_amd64.zip", "darwin-amd64"),
-            ("Darwin", "aarch64"): ("whatsapp_10.9.0_darwin_arm64.zip", "darwin-arm64"),
-            ("Windows", "AMD64"): ("whatsapp_10.9.0_windows_amd64.zip", "windows-amd64.exe"),
+            ("Linux", "amd64"): ("whatsapp_10.10.0_linux_amd64.zip", "linux-amd64"),
+            ("Darwin", "x86_64"): ("whatsapp_10.10.0_darwin_amd64.zip", "darwin-amd64"),
+            ("Darwin", "aarch64"): ("whatsapp_10.10.0_darwin_arm64.zip", "darwin-arm64"),
+            ("Windows", "AMD64"): ("whatsapp_10.10.0_windows_amd64.zip", "windows-amd64.exe"),
         }
         for (system, machine), (asset, member) in expected.items():
             with self.subTest(system=system, machine=machine):

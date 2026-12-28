@@ -346,8 +346,9 @@ REMOVE_SCHEMA = {
 async def _dispatch(event=None, gateway=None, **kwargs):
     from . import live_calls, session_watch
 
-    if await live_calls.webhook(_CTX, event, gateway):
-        return {"action": "skip", "reason": "gowa call webhook"}
+    directive = await live_calls.webhook(_CTX, event, gateway)
+    if directive is not None:
+        return directive
     return await session_watch.pre_gateway_dispatch(event=event, gateway=gateway, **kwargs)
 
 
@@ -362,6 +363,7 @@ def register(ctx: Any) -> None:
         ctx.on_unload(session_watch.shutdown)
         ctx.on_unload(live_calls.shutdown)
     ctx.register_hook("pre_gateway_dispatch", _dispatch)
+    ctx.register_hook("post_gateway_admission", live_calls.manual_notice)
     ctx.register_command(
         "gowa-watch",
         session_watch.command,

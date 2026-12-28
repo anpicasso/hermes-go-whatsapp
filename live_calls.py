@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import re
+import secrets
 import threading
 import time
 from contextvars import copy_context
@@ -19,6 +20,7 @@ _LIMIT = 300
 _RING = 30
 _ID = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 _JID = re.compile(r"([1-9][0-9]{6,14}@s\.whatsapp\.net|[1-9][0-9]{0,19}@lid)")
+_notices = {}
 _stop = threading.Event()
 _last_peer = None
 _log = logging.getLogger(__name__)
@@ -71,12 +73,14 @@ def _remember(ctx, cfg, raw):
     now = time.time()
     with session_watch._db() as db:
         db.execute("DELETE FROM call_receipts WHERE expires<=?", (now,))
-        if event in ("call.accept", "call.reject", "call.terminate"):
+        if event in ("call.accept", "call.reject", "call.terminate") or (
+                event == "call.offer" and p.get("is_call_ended") is True):
             db.execute("INSERT INTO call_receipts(slot,cid,state,expires) VALUES (?,?,'closed',?) "
                        "ON CONFLICT(slot,cid) DO UPDATE SET state='closed', details='{}', expires=excluded.expires "
                        "WHERE state IN ('manual','auto')", (slot, cid, now + _RING + 5))
             return None
         if (event != "call.offer" or p.get("auto_rejected") is not False or p.get("video", False) is not False
+                or p.get("is_call_ended", False) is not False
                 or p.get("group_jid") or p.get("is_from_me", False) is not False):
             return None
         stamp = datetime.fromisoformat(raw["timestamp"].replace("Z", "+00:00"))
@@ -98,27 +102,46 @@ def _remember(ctx, cfg, raw):
         if db.execute("INSERT OR IGNORE INTO call_receipts VALUES (?,?,?,?,?)",
                       (slot, cid, cfg.get("mode", "manual"), stamp.timestamp() + _RING,
                        json.dumps(details))).rowcount:
-            return cid, peer.split("@")[0][-4:]
+            return cid, peer.split("@")[0][-4:], stamp.timestamp() + _RING
+
+
+def _incoming_route(cfg):
+    if not isinstance(cfg, dict) or cfg.get("enabled") is not True:
+        return None
+    name = cfg.get("webhook_route", "gowa-calls")
+    if not isinstance(name, str) or not session_watch._ROUTE_RE.fullmatch(name):
+        return None
+    if session_watch._enabled() and name == session_watch._route_name():
+        _log.warning("Incoming calls need a separate route; leaving this route to gowa_watch")
+        return None
+    return name
+
+
+def manual_notice(*, platform, source, message_id, text, **_):
+    """Only Hermes delivers replies. Never echo a webhook prompt or caller data."""
+    if platform != "webhook":
+        return None
+    pending = _notices.pop((source.get("chat_name"), message_id, text), None)
+    if pending is not None:
+        expires, notice = pending
+        return {"action": "handled", "reply": notice if expires > time.time() else None}
 
 
 async def webhook(ctx, event, gateway):
     source = getattr(event, "source", None)
     platform = getattr(source, "platform", None)
     if getattr(platform, "value", platform) != "webhook":
-        return False
+        return None
     cfg = ctx.get_config("incoming_calls", {})
-    if not isinstance(cfg, dict):
-        return False
-    name = cfg.get("webhook_route", "gowa-calls")
+    name = _incoming_route(cfg)
     if not name or getattr(source, "chat_name", None) != f"webhook/{name}":
-        return False
+        return None
     # Never pass even a malformed delivery on the dedicated route to an agent.
+    skip = {"action": "skip", "reason": "gowa call webhook"}
     try:
-        if (cfg.get("enabled") is not True or not session_watch._ROUTE_RE.fullmatch(name)
-                or name == ctx.get_config("watch_route", session_watch.DEFAULT_ROUTE)
-                or getattr(source, "user_id", None) != f"webhook:{name}"
+        if (getattr(source, "user_id", None) != f"webhook:{name}"
                 or getattr(event, "allow_gateway_control", True) is not False):
-            return True
+            return skip
         # Hermes verifies the HMAC over the original bytes before dispatch. Refuse
         # unpinned and insecure local routes too; a reconstructed JSON body isn't signed.
         adapter = gateway._intake_adapter_for(source)
@@ -126,25 +149,32 @@ async def webhook(ctx, event, gateway):
         secret = route.get("secret", getattr(adapter, "_global_secret", None))
         if (route.get("signature") != "github" or not isinstance(secret, str)
                 or not secret.strip() or secret.strip() == "INSECURE_NO_AUTH"):
-            return True
+            return skip
         receipt = await asyncio.to_thread(_remember, ctx, cfg, event.raw_message)
         if receipt:
-            cid, suffix = receipt
+            cid, suffix, expires = receipt
             if cfg.get("mode") == "auto":
                 ctx.spawn_task(_auto_answer(ctx, cid), name="gowa:answer")
             elif (destination := route.get("deliver", "log")) != "log":
-                # Only static destinations from trusted route config, never a rendered caller field.
                 extra = route.get("deliver_extra", {})
-                if any("{" in str(v) for v in extra.values()):
-                    return True
-                result = await adapter._deliver_cross_platform(
-                    destination, f"WhatsApp voice call …{suffix} (call_id: {cid}). Answer, reject or ignore?",
-                    {"profile": getattr(source, "profile", None), "deliver_extra": extra})
-                if not result.success:
-                    _log.warning("Incoming call notification unavailable")
+                if (not destination or destination == "github_comment" or "{" in destination
+                        or any("{" in str(v) for v in extra.values())):
+                    return skip
+                # One-use handoff to post_gateway_admission. Bound abandoned admissions.
+                token = secrets.token_hex(16)
+                if len(_notices) >= 64:
+                    for key, (deadline, _) in list(_notices.items()):
+                        if deadline <= time.time():
+                            _notices.pop(key, None)
+                    if len(_notices) >= 64:
+                        _log.warning("Too many pending GOWA notices; check call status")
+                        return skip
+                notice = f"WhatsApp voice call …{suffix} (call_id: {cid}). Answer, reject or ignore?"
+                _notices[source.chat_name, event.message_id, token] = expires, notice
+                return {"action": "rewrite", "text": token}
     except Exception as exc:
         _log.warning("Ignored GOWA call event (%s)", type(exc).__name__)
-    return True
+    return skip
 
 
 async def _auto_answer(ctx, cid):
@@ -186,8 +216,8 @@ def _lookup(ctx, cid, action, automatic=False):
         raise GowaError("Call changed")
     if pending:
         cfg = ctx.get_config("incoming_calls", {})
-        if (current.get("state") != "ringing" or not _allowed(cfg, d["peers"])
-                or cfg.get("webhook_route", "gowa-calls") != d["route"]
+        if (current.get("state") != "ringing" or _incoming_route(cfg) != d["route"]
+                or not _allowed(cfg, d["peers"])
                 or cfg.get("mode", "manual") != row["state"]
                 or action == "hangup" or (action != "status" and automatic != (row["state"] == "auto"))):
             raise GowaError("No eligible ringing offer")
@@ -387,6 +417,7 @@ def _run_bridge(ctx, d, slot, cid, token, engine, instructions, scope):
 def shutdown():
     global _last_peer
     _stop.set()
+    _notices.clear()
     _last_peer = None
 
 

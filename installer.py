@@ -30,30 +30,30 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
-GOWA_VERSION = "v10.9.0"
+GOWA_VERSION = "v10.10.0"
 _RELEASE_BASE = (
     "https://github.com/aldinokemal/go-whatsapp-web-multidevice/"
     f"releases/download/{GOWA_VERSION}"
 )
 _RELEASES = {
     ("Linux", "x86_64"): (
-        "whatsapp_10.9.0_linux_amd64.zip",
-        "b8b8e793d2bb0d7136b522aba80cc4a6259d848354c33c7c5e3bdb011011aff1",
+        "whatsapp_10.10.0_linux_amd64.zip",
+        "cf662f8fcf5627651f5de8f640ad1e32dfd131050afae3605ddd2081f40c0256",
         "linux-amd64",
     ),
     ("Darwin", "x86_64"): (
-        "whatsapp_10.9.0_darwin_amd64.zip",
-        "3cbbd52c74c6a8e77c35fbaaaf892685cf631ab647f0335676ee4e5ac14fdec2",
+        "whatsapp_10.10.0_darwin_amd64.zip",
+        "4f72236cf840a2875071a689f91a62f07ec8769877ee24ca2c62f5d931e9810d",
         "darwin-amd64",
     ),
     ("Darwin", "arm64"): (
-        "whatsapp_10.9.0_darwin_arm64.zip",
-        "22b5a1008c4188bc2bcf0ec52f03458ef79b9537424fecc3b673ce1fc505b40f",
+        "whatsapp_10.10.0_darwin_arm64.zip",
+        "fc12bf261b7616130d3589a74f93ec26a504cf75dfe9170f3f65120db6aed983",
         "darwin-arm64",
     ),
     ("Windows", "amd64"): (
-        "whatsapp_10.9.0_windows_amd64.zip",
-        "522f868ff0f782d7769edb4e41cb69fe78b8bf6d71a949e23aa7f5671631fab3",
+        "whatsapp_10.10.0_windows_amd64.zip",
+        "8020aed15b1cbcb2da79a4a378d7a470f072e9afea607a8a25744344b8398358",
         "windows-amd64.exe",
     ),
 }

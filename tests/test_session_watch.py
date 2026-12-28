@@ -132,6 +132,16 @@ class SessionWatchTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.dict(sys.modules, {"gateway.session_context": context}):
             return json.loads(WATCH.tool(args))
 
+    async def test_disabled_incoming_and_route_collision_preserve_existing_watch(self):
+        self.ctx.config.update(watch_route=" gowa-calls ")
+        with mock.patch.object(PLUGIN, "_CTX", self.ctx):
+            for enabled in (False, True):
+                self.ctx.config["incoming_calls"] = dict(enabled=enabled, webhook_route="gowa-calls")
+                event = webhook_event(route="gowa-calls", message_id=f"msg-{enabled}")
+                result = await PLUGIN._dispatch(event=event, session_store=self.store)
+                self.assertEqual(result, {"action": "skip", "reason": "gowa session watch"})
+        self.assertEqual(len(self.ctx.injected), 2)
+
     async def test_matching_message_injects_once_and_dedupes(self) -> None:
         first = await self.hook(webhook_event())
         second = await self.hook(webhook_event())
@@ -565,7 +575,8 @@ class SessionWatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(context.tools, ["gowa_devices", "gowa_device_login", "gowa_device_remove", "gowa_call_reminder", "gowa_call", "gowa_watch"])
         self.assertEqual(context.cli_commands, ["gowa"])
         self.assertEqual(context.slash_commands, ["gowa-watch"])
-        self.assertEqual([(name, cb) for name, cb in context.hooks], [("pre_gateway_dispatch", PLUGIN._dispatch)])
+        self.assertEqual(context.hooks, [("pre_gateway_dispatch", PLUGIN._dispatch),
+                                         ("post_gateway_admission", PLUGIN.live_calls.manual_notice)])
         self.assertEqual(len(context.unload), 2)
         self.assertIs(context.unload[0], WATCH.shutdown)
 

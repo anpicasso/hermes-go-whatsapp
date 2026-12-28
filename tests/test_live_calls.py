@@ -49,8 +49,9 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
                           dict(voice_calls=True, call_media=False) if path == "/app/info" else device))
         self.bridge = self.enterContext(patch.object(C, "_bridge", return_value="finished"))
         self.route = dict(signature="github", secret="test", deliver="telegram", deliver_extra={"chat_id": "42"})
-        self.notify = AsyncMock(return_value=Obj(success=True))
-        adapter = Obj(_routes={"gowa-calls": self.route}, _deliver_cross_platform=self.notify)
+        self.admit = hooks["post_gateway_admission"]
+        self.notices = []
+        adapter = Obj(_routes={"gowa-calls": self.route})
         self.gateway = Obj(_intake_adapter_for=lambda source: adapter)
         self.source = Obj(platform="webhook", chat_name="webhook/gowa-calls", user_id="webhook:gowa-calls")
 
@@ -64,8 +65,17 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
         data = {"call_id": "ring", "from": RING["peer_jid"], "auto_rejected": False, **(payload or {})}
         raw = dict(event=event, payload=data, device_id=SLOT, device_jid=SENDER + ":1@s.whatsapp.net",
                    timestamp=datetime.now(timezone.utc).isoformat())
-        msg = Obj(raw_message={**raw, **kwargs}, source=self.source, allow_gateway_control=False)
-        self.assertEqual((await self.dispatch(event=msg, gateway=self.gateway))["action"], "skip")
+        msg = Obj(raw_message={**raw, **kwargs}, source=self.source, allow_gateway_control=False, message_id="delivery")
+        result = await self.dispatch(event=msg, gateway=self.gateway)
+        if result["action"] == "skip":
+            return
+        self.assertEqual(result["action"], "rewrite")
+        delivery = dict(platform="webhook", source=vars(self.source), text=result["text"], message_id=msg.message_id)
+        self.assertIsNone(self.admit(**{**delivery, "message_id": "other"}))
+        handled = self.admit(**delivery)
+        self.assertEqual(handled["action"], "handled")
+        self.notices.append(handled["reply"])
+        self.assertIsNone(self.admit(**delivery))
 
     async def finished(self):
         self.assertTrue(await asyncio.to_thread(C._busy.acquire, True, 3))
@@ -184,10 +194,8 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.tool_call("reject", call_id="ring")["ok"])
         await self.deliver()
         await self.deliver()
-        self.notify.assert_awaited_once()
-        self.assertEqual(self.notify.call_args.args[0], "telegram")
-        self.assertEqual(self.notify.call_args.args[2]["deliver_extra"], {"chat_id": "42"})
-        self.assertNotIn(TARGET, self.notify.call_args.args[1])
+        self.assertEqual(self.notices, [f"WhatsApp voice call …{TARGET[-4:]} (call_id: ring). Answer, reject or ignore?"])
+        self.assertNotIn(TARGET, self.notices[0])
         self.assertFalse(self.tool_call("answer", call_id="different")["ok"])
         self.assertFalse(self.tool_call("hangup")["ok"])
         self.assertEqual(self.tool_call("status")["data"]["call_id"], "ring")
@@ -213,6 +221,32 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.paths().count("/call/reject"), 1)
         self.engine.assert_not_called()
 
+    async def test_unconfigured_routes_pass_through_but_exclusive_route_consumes_invalid_events(self):
+        event = Obj(source=self.source, raw_message={}, allow_gateway_control=False)
+        self.settings.pop("incoming_calls")
+        self.assertIsNone(await self.dispatch(event=event, gateway=self.gateway))
+        for cfg in ({"enabled": False}, {"enabled": True, "webhook_route": 123}):
+            self.settings["incoming_calls"] = cfg
+            self.assertIsNone(await self.dispatch(event=event, gateway=self.gateway))
+        self.settings.update(incoming_calls=self.cfg, watch_route="gowa-calls", watch_enabled=False)
+        result = await self.dispatch(event=event, gateway=self.gateway)
+        self.assertEqual(result, {"action": "skip", "reason": "gowa call webhook"})
+        self.assertIsNone(self.admit(platform="webhook", source=vars(self.source), message_id="x", text="caller"))
+        self.assertFalse(self.tasks or self.notices)
+
+    async def test_ended_offer_cannot_be_reopened(self):
+        await self.deliver(payload=dict(is_call_ended=True))
+        await self.deliver()
+        self.assertFalse(self.notices)
+        self.api.return_value = RING
+        self.assertFalse(self.tool_call("answer", call_id="ring")["ok"])
+
+    async def test_no_manual_notification_to_dynamic_or_non_chat_destinations(self):
+        for dest in ("log", "github_comment", "{platform}", "telegram"):
+            self.route.update(deliver=dest, deliver_extra={"chat_id": "{payload.from}"} if dest == "telegram" else {})
+            await self.deliver(payload=dict(call_id="offer-" + str(len(dest))))
+        self.assertFalse(self.notices)
+
     async def test_ignore_untrusted_and_malformed_offers(self):
         for secret in (None, "", "INSECURE_NO_AUTH"):
             self.route.update(secret=secret)
@@ -220,9 +254,6 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
         self.route.update(secret="test", signature="none")
         await self.deliver()
         self.route.update(signature="github")
-        self.cfg["enabled"] = False
-        await self.deliver()
-        self.cfg["enabled"] = True
         for ids in ([], None, "*", ["*", RING["peer_jid"]], ["abc@lid"], [SENDER + "@s.whatsapp.net"]):
             self.cfg["allowed_jids"] = ids
             await self.deliver()
@@ -232,24 +263,24 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
         for data in (dict(auto_rejected=True), dict(video=True), dict(group_jid="1@g.us"), dict(call_id="x\ny"),
                      {"from": "1234@g.us"}, {"from": "bad"}, dict(is_from_me=True), dict(from_lid="bad")):
             await self.deliver(payload=data)
-        self.notify.assert_not_called()
+        self.assertFalse(self.notices)
         self.api.assert_not_called()
         self.assertFalse(self.tasks)
         await self.deliver()
-        self.notify.assert_awaited_once()
+        self.assertEqual(len(self.notices), 1)
 
     async def test_closed_or_expired_offers_cannot_be_replayed(self):
         self.api.return_value = RING
         await self.deliver("call.accept")
         await self.deliver()
-        self.notify.assert_not_called()
+        self.assertFalse(self.notices)
         for event in ("call.reject", "call.terminate", "call.accept"):
             self.api.return_value = dict(RING, call_id=event)
             await self.deliver(payload=dict(call_id=event))
             await self.deliver(event, payload=dict(call_id=event))
             await self.deliver(payload=dict(call_id=event))
             self.assertFalse(self.tool_call("answer", call_id=event)["ok"])
-        self.assertEqual(self.notify.await_count, 3)
+        self.assertEqual(len(self.notices), 3)
         await self.deliver(payload=dict(call_id="expired"))
         self.api.return_value = dict(RING, call_id="expired")
         with patch.object(C.time, "time", return_value=C.time.time() + 31):
@@ -281,7 +312,7 @@ class CallTests(unittest.IsolatedAsyncioTestCase):
         await self.finished()
         self.assertEqual(self.paths(), ["/call/status", "/call/answer", "/call/status"])
         self.assertEqual(self.bridge.call_args.args[6], self.cfg["instructions"])
-        self.notify.assert_not_called()
+        self.assertFalse(self.notices)
 
     def test_live_does_not_require_file_playback_or_inherit_reminder_route(self):
         device = dict(id=SLOT, phone_number=SENDER, state="logged_in")
